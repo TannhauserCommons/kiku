@@ -11,6 +11,11 @@ use super::{words, Word};
 const SENTINEL_START: u32 = 0xE000;
 const SENTINEL_END: u32 = 0xF8FF;
 
+/// Whether `c` stands for a snippet found in a line.
+pub(crate) fn is_sentinel(c: char) -> bool {
+    (SENTINEL_START..=SENTINEL_END).contains(&(c as u32))
+}
+
 /// One word of a trigger's phrase.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Part {

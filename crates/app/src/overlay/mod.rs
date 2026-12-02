@@ -1410,13 +1410,15 @@ impl Window {
     /// it should be as a word to listen for. Each only when asked, never both at once.
     fn add_correction(&mut self, hotword: bool) {
         let correction = &self.settings.view.correction;
-        let (heard, fix) = (correction.heard.text.trim().to_owned(), correction.fix.text.trim().to_owned());
+        // A rule keeps the spaces typed at the ends of what was heard and what it should be; a word to listen for has none.
+        let (heard, fix) = (correction.heard.text.clone(), correction.fix.text.clone());
         let app = correction.app.clone().filter(|_| correction.only_app);
-        if fix.is_empty() || (!hotword && heard.is_empty()) {
+        if fix.trim().is_empty() || (!hotword && heard.trim().is_empty()) {
             let missing = if hotword { "Type what it should be first: that's the word to listen for" } else { "Type what was heard and what it should be first" };
             return self.notify(missing.into(), true);
         }
         let (added, done) = if hotword {
+            let fix = fix.trim().to_owned();
             let listening = self.controls.words.settings().hotwords;
             let done = if listening { format!("Listening for {fix} from the next phrase") } else { format!("Added {fix}; turn on Listen for @ words to use it") };
             (self.controls.words.add_word(&fix), done)

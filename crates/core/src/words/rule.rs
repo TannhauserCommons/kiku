@@ -1,11 +1,10 @@
 //! One word rule ready to match. A rule's two sides are kept as the file says them (`kicku`, `"$"`, `~ \d+ x`);
 //! this reads them: plain words, number slots, quoted exact text or a pattern.
 
-use std::collections::HashMap;
-
 use regex::{Regex, RegexBuilder};
 
 use super::{in_word, same_letter};
+use crate::actions::matching::is_sentinel;
 
 /// What a rule finds.
 #[derive(Clone, Debug)]
@@ -44,9 +43,6 @@ impl PartialEq for Rule {
     }
 }
 
-/// Matches a pattern rule found in a line, by where each begins: the character after the last, and the replacement.
-pub(super) type Hits = HashMap<usize, (usize, String)>;
-
 impl Rule {
     /// `from` and `to` as the file keeps them: quoted text starts with `"`, a pattern with `~`.
     pub(super) fn new(from: &str, to: &str) -> Result<Rule, String> {
@@ -58,9 +54,12 @@ impl Rule {
             Find::Text(text_of(from).chars().collect())
         } else {
             let (words, names) = words_of(from)?;
-            for name in slot_names(&replacement) {
-                if !names.contains(&name) {
-                    return Err(format!("{{{name}}} is in the replacement but not in the words before =>"));
+            // A quoted replacement keeps a brace it has no slot for as text, so it can hold `{label}`.
+            if !to.starts_with('"') {
+                for name in slot_names(&replacement) {
+                    if !names.contains(&name) {
+                        return Err(format!("{{{name}}} is in the replacement but not in the words before =>"));
+                    }
                 }
             }
             Find::Words(words)
@@ -77,20 +76,26 @@ impl Rule {
         matches!(self.find, Find::Words(_))
     }
 
-    /// How long its words are, for trying the longest first; a number slot counts as one character.
+    /// How many characters it is written to find, for trying the longest first: a number slot counts as one
+    /// and a space between words as one.
     pub(super) fn length(&self) -> usize {
         match &self.find {
-            Find::Words(words) => words.iter().flatten().map(|part| match part { Part::Text(text) => text.len(), Part::Number(_) => 1 }).sum::<usize>() + words.len(),
+            Find::Words(words) => words.iter().flatten().map(|part| match part { Part::Text(text) => text.len(), Part::Number(_) => 1 }).sum::<usize>() + words.len() - 1,
             Find::Text(text) => text.len(),
             Find::Pattern(_) => 0,
         }
     }
 
-    /// Where a match starting at `start` ends, and what replaces it. A pattern's matches are `hits`, found
-    /// beforehand by [`Rule::hits`].
-    pub(super) fn match_at(&self, text: &[char], start: usize, hits: &Hits) -> Option<(usize, String)> {
+    /// Whether it has a number slot, which loses a tie in length to a rule with only fixed text.
+    pub(super) fn has_slots(&self) -> bool {
+        matches!(&self.find, Find::Words(words) if words.iter().flatten().any(|part| matches!(part, Part::Number(_))))
+    }
+
+    /// Where a match starting at `start` ends, and what replaces it. A pattern looks through `search`, made
+    /// for the line by [`Rule::search`].
+    pub(super) fn match_at(&self, text: &[char], start: usize, search: &mut Search) -> Option<(usize, String)> {
         match &self.find {
-            Find::Pattern(_) => hits.get(&start).cloned(),
+            Find::Pattern(pattern) => search.hit_at(pattern, &self.replacement, start),
             Find::Text(exact) => {
                 let end = start + exact.len();
                 (end <= text.len() && text[start..end].iter().zip(exact).all(|(&a, &b)| same_letter(a, b))).then(|| (end, self.replacement.clone()))
@@ -128,22 +133,73 @@ impl Rule {
         }
     }
 
-    /// Every match of a pattern rule in `text`, none for the other kinds. A pattern is tried on the whole line
-    /// once, so it can look at what comes before and after a match.
-    pub(super) fn hits(&self, text: &[char]) -> Hits {
-        let Find::Pattern(pattern) = &self.find else { return Hits::new() };
-        let line: String = text.iter().collect();
-        let mut starts: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
-        starts.push(line.len());
-        let at = |byte: usize| starts.binary_search(&byte).unwrap_or_else(|next| next);
-        let mut hits = Hits::new();
-        for captures in pattern.captures_iter(&line) {
-            let Some(found) = captures.get(0).filter(|found| !found.is_empty()) else { continue };
-            let mut replacement = String::new();
-            captures.expand(&self.replacement, &mut replacement);
-            hits.insert(at(found.start()), (at(found.end()), replacement));
+    /// What a pattern rule searches in `text`: the stretches between the markers of inline paste actions, so a
+    /// pattern can neither take a marker nor see across one. Empty for the other kinds.
+    pub(super) fn search(&self, text: &[char]) -> Search {
+        let mut search = Search::default();
+        if !self.is_pattern() {
+            return search;
         }
-        hits
+        let mut start = 0;
+        for stretch in text.split(|&c| is_sentinel(c)) {
+            if !stretch.is_empty() {
+                let line: String = stretch.iter().collect();
+                let mut bytes: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+                bytes.push(line.len());
+                search.stretches.push(Stretch { start, line, bytes });
+            }
+            start += stretch.len() + 1;
+        }
+        search
+    }
+}
+
+/// What a pattern looks through in one line.
+#[derive(Default)]
+pub(super) struct Search {
+    stretches: Vec<Stretch>,
+    /// The first match found from a place on, so a line is not searched again for each character.
+    found: Option<(usize, Option<Hit>)>,
+}
+
+/// Text between markers: where it starts in the line, and the byte each of its characters starts at, then its length.
+struct Stretch {
+    start: usize,
+    line: String,
+    bytes: Vec<usize>,
+}
+
+/// A match: where it starts and ends in the line, and what replaces it.
+type Hit = (usize, usize, String);
+
+impl Search {
+    /// The match starting at `at`, searching from there so that text an earlier rule took is not looked at.
+    fn hit_at(&mut self, pattern: &Regex, replacement: &str, at: usize) -> Option<(usize, String)> {
+        let kept = matches!(&self.found, Some((from, hit)) if *from <= at && hit.as_ref().is_none_or(|hit| hit.0 >= at));
+        if !kept {
+            self.found = Some((at, self.next_hit(pattern, replacement, at)));
+        }
+        self.found.as_ref()?.1.as_ref().filter(|hit| hit.0 == at).map(|hit| (hit.1, hit.2.clone()))
+    }
+
+    /// The first match of more than nothing starting at or after `from`.
+    fn next_hit(&self, pattern: &Regex, replacement: &str, from: usize) -> Option<Hit> {
+        for stretch in self.stretches.iter().filter(|stretch| stretch.start + stretch.bytes.len() > from) {
+            let char_at = |byte: usize| stretch.bytes.binary_search(&byte).unwrap_or_else(|next| next);
+            let mut local = from.saturating_sub(stretch.start);
+            while local < stretch.bytes.len() - 1 {
+                let Some(captures) = pattern.captures_at(&stretch.line, stretch.bytes[local]) else { break };
+                let Some(found) = captures.get(0) else { break };
+                if found.is_empty() {
+                    local = char_at(found.start()) + 1;
+                    continue;
+                }
+                let mut replaced = String::new();
+                captures.expand(replacement, &mut replaced);
+                return Some((stretch.start + char_at(found.start()), stretch.start + char_at(found.end()), replaced));
+            }
+        }
+        None
     }
 }
 
@@ -154,6 +210,10 @@ fn pattern_error(error: regex::Error) -> String {
 
 /// Where the number starting at `start` ends: digits, with a `,` or `.` between digits inside (3,000 and 2.5).
 fn number_end(text: &[char], start: usize) -> Option<usize> {
+    // The middle of a number, such as the 5 of 3.5, is not where one starts.
+    if start >= 2 && matches!(text[start - 1], ',' | '.') && text[start - 2].is_ascii_digit() {
+        return None;
+    }
     let digits = |from: usize| text[from.min(text.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
     let mut end = start + digits(start);
     if end == start {

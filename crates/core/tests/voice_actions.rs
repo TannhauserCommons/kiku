@@ -420,3 +420,30 @@ fn v4_the_header_and_instructions_explain_actions() {
     }
     assert!(ASSISTANT_INSTRUCTIONS.contains("\\n"), "how to write a line break in pasted text");
 }
+
+// ---- Word rules with patterns beside voice actions (the approved word-rules plan, part 2) ----
+
+#[test]
+fn p1_a_pattern_cannot_take_or_repeat_an_inline_snippet_in_captions_dictation_or_the_try_box() {
+    let file = "> sig => paste Regards\n~ \\S+ => w\n~ (?<a>q)\\S* => $a$a\n";
+    let words = Words::parse(file);
+    assert!(words.skipped.is_empty(), "{:?}", words.skipped);
+    // Everything a pattern could reach becomes w; the snippet, a marker while rules run, comes through once.
+    assert_eq!(plan(&words, &["thanks sig now"], "Notepad"), vec![paste("w Regards w ")]);
+    let shown = words.preview("thanks sig now", &settings());
+    let dictation = shown.iter().find(|(name, _)| name == "Dictation").unwrap();
+    assert_eq!(dictation.1, "w [sig] w");
+    let caption = shown.iter().find(|(name, _)| name == "Captions").unwrap();
+    assert_eq!(caption.1, "w w w");
+}
+
+#[test]
+fn p2_a_rules_capital_follows_the_setting_in_captions_and_dictation_alike() {
+    let words = Words::parse("> sig => paste Regards\num =>\n\"colour\" => color\n~ ^okay\\b => sure\n");
+    let off = WordSettings { capitals: false, ..settings() };
+    let say = |settings: &WordSettings| words.plan(&["Um, colour sig".to_owned(), "Okay then".to_owned()], "Notepad", settings);
+    assert_eq!(say(&settings()), vec![paste("Color Regards Sure then ")]);
+    assert_eq!(say(&off), vec![paste("color Regards sure then ")]);
+    assert_eq!(words.apply("Um, colour", "", Output::Captions, &settings()), "Color");
+    assert_eq!(words.apply("Um, colour", "", Output::Captions, &off), "color");
+}
