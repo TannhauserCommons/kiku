@@ -257,6 +257,8 @@ pub struct Entry {
     pub kind: Kind,
     /// A rule ready to match, if it is one that reads.
     rule: Option<Rule>,
+    /// The line it was read from, so reading the file again can keep a rule compiled for the same text.
+    text: String,
     /// Its line in the file, from 0.
     line: usize,
 }
@@ -277,18 +279,6 @@ pub struct Words {
     pub skipped: Vec<(usize, String)>,
     /// The voice actions, looked up when dictating.
     index: Index<Action>,
-    /// Each rule line as last read with its compiled rule, so reading again compiles only what changed.
-    compiled: Compiled,
-}
-
-/// Rule lines by their text. Never part of what makes two files equal.
-#[derive(Clone, Default)]
-struct Compiled(HashMap<String, (Kind, Rule)>);
-
-impl PartialEq for Compiled {
-    fn eq(&self, _: &Compiled) -> bool {
-        true
-    }
 }
 
 /// Counts only: the lines can hold snippet text.
@@ -373,6 +363,13 @@ enum Parsed {
 impl Words {
     pub fn parse(text: &str) -> Words {
         let mut words = Words { lines: text.lines().map(str::to_owned).collect(), ..Default::default() };
+        words.read_lines();
+        words
+    }
+
+    /// [`Words::parse`] for a file that changed from `before`: a line it still has keeps the rule compiled for it.
+    fn parse_after(text: &str, before: &Words) -> Words {
+        let mut words = Words { lines: text.lines().map(str::to_owned).collect(), entries: before.entries.clone(), ..Default::default() };
         words.read_lines();
         words
     }
@@ -569,12 +566,12 @@ impl Words {
         self.read_lines_with(None);
     }
 
-    /// Reads `lines` again. A rule line that was an entry before, and `added`, a line just validated, keep
-    /// the rule already compiled for them instead of compiling every pattern in the file again.
+    /// Reads `lines` again. A line that was a rule before, and `added`, a line just validated, keep the rule
+    /// already compiled for them instead of compiling every pattern in the file again.
     fn read_lines_with(&mut self, added: Option<(String, (Kind, Rule))>) {
-        let mut known = std::mem::take(&mut self.compiled).0;
+        let mut known: HashMap<String, (Kind, Rule)> = std::mem::take(&mut self.entries).into_iter().filter_map(|entry| Some((entry.text, (entry.kind, entry.rule?)))).collect();
         known.extend(added);
-        (self.entries, self.skipped) = (Vec::new(), Vec::new());
+        self.skipped = Vec::new();
         let mut section: Option<String> = None;
         let mut firsts: HashMap<(Option<String>, Once), usize> = HashMap::new();
         for (at, text) in self.lines.iter().enumerate() {
@@ -594,7 +591,7 @@ impl Words {
                         }
                         firsts.insert(key, at + 1);
                     }
-                    self.entries.push(Entry { section: section.clone(), kind, rule, line: at });
+                    self.entries.push(Entry { section: section.clone(), kind, rule, text: text.clone(), line: at });
                 }
                 Err(why) => self.skipped.push((at + 1, why)),
             }
@@ -609,7 +606,6 @@ impl Words {
             _ => None,
         });
         self.index = Index::build(triggers);
-        self.compiled = Compiled(self.entries.iter().filter_map(|entry| Some((self.lines[entry.line].clone(), (entry.kind.clone(), entry.rule.clone()?)))).collect());
     }
 
     /// Rules, everywhere and then in `app`'s section, then transforms in the same order; `capitals` as
@@ -917,7 +913,7 @@ impl WordBook {
         if !state.watch.changed(&self.path) {
             return false;
         }
-        state.words = Arc::new(self.read());
+        state.words = Arc::new(self.read(&state.words));
         true
     }
 
@@ -989,7 +985,7 @@ impl WordBook {
     /// Creates the file with a short commented header if it is missing; returns its path, for opening it.
     pub fn create(&self) -> io::Result<&Path> {
         if !self.path.exists() {
-            self.write(&Words::parse(HEADER), &mut self.state.lock().unwrap())?;
+            self.write(Words::parse(HEADER), &mut self.state.lock().unwrap())?;
         }
         Ok(&self.path)
     }
@@ -997,24 +993,24 @@ impl WordBook {
     /// Changes the file as it is on disk now, writing it in one step.
     fn edit(&self, change: impl FnOnce(&mut Words) -> Result<(), String>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let mut words = if self.path.exists() { self.read() } else { Words::parse(HEADER) };
+        let mut words = if self.path.exists() { self.read(&state.words) } else { Words::parse(HEADER) };
         change(&mut words).map_err(io::Error::other)?;
-        self.write(&words, &mut state)
+        self.write(words, &mut state)
     }
 
-    fn write(&self, words: &Words, state: &mut Loaded) -> io::Result<()> {
+    fn write(&self, words: Words, state: &mut Loaded) -> io::Result<()> {
         if let Some(folder) = self.path.parent() {
             fs::create_dir_all(folder)?;
         }
         transcripts::replace(&self.path, &words.to_text())?;
         state.watch.wrote(&self.path);
-        state.words = Arc::new(words.clone());
+        state.words = Arc::new(words);
         Ok(())
     }
 
     /// The file's rules, logging the lines skipped; a missing or unreadable file has none.
-    fn read(&self) -> Words {
-        let words = Words::parse(&fs::read_to_string(&self.path).unwrap_or_default());
+    fn read(&self, before: &Words) -> Words {
+        let words = Words::parse_after(&fs::read_to_string(&self.path).unwrap_or_default(), before);
         for (line, why) in &words.skipped {
             log::write(format!("words.txt line {line} skipped: {why}"));
         }
@@ -1456,6 +1452,33 @@ mod tests {
         assert!(words.remove(&hello));
         assert_eq!(built(), 0);
         assert_eq!(words.apply("aaa cat", "", Output::Captions, &BOTH), "x dog");
+    }
+
+    // The review of the approved word-rules plan, part 2: editing through the book compiles only the new or changed lines.
+    #[test]
+    fn the_word_book_compiles_only_the_lines_that_changed() {
+        use rule::COMPILED;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-words/compile-count.txt");
+        let _ = fs::remove_file(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "~ a+ => x\n~ b+ => y\n[Discord]\n~ c+ => z\nhello => hi\n").unwrap();
+        let book = WordBook::at(path.clone());
+        assert!(book.refresh());
+        let built = || COMPILED.with(|count| count.replace(0));
+        assert_eq!(built(), 4, "a first read compiles every rule");
+        book.add_rule("cat", "dog", None).unwrap();
+        assert_eq!(built(), 1, "adding one rule compiles that rule only");
+        book.add_rule("cat", "dog", Some("Slack")).unwrap();
+        let hello = book.words().entries().iter().find(|e| matches!(&e.kind, Kind::Rule { from, .. } if from == "hello")).unwrap().clone();
+        book.remove(&hello).unwrap();
+        assert_eq!(built(), 1, "a second new rule compiles, a removal compiles nothing");
+        assert_eq!(book.apply("aaa cat", "", Output::Captions), "x dog");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("~ d+ => w\n");
+        fs::write(&path, text).unwrap();
+        book.state.lock().unwrap().watch = FileWatch::default();
+        assert!(book.refresh());
+        assert_eq!(built(), 1, "a file edited elsewhere keeps the rules of the lines it still has");
     }
 
     // The review of the approved word-rules plan, part 2: the instructions show \\ for a backslash.
