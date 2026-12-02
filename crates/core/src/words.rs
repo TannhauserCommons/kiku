@@ -59,7 +59,7 @@ I use Kiku for live captions and dictation on Windows. Change what it does to my
 
 The steps live in one plain text file, %APPDATA%\\kiku\\words.txt, which Kiku reloads as soon as it is saved. One entry per line:
 
-    # a comment; a # with spaces around it also starts a comment at the end of a rule, @ or ! line (not a > line)
+    # a comment; a # with spaces around it and text after it also starts a comment at the end of a rule, @ or ! line (not a > line), while a # ending the line is kept, so hashtag => # works
     kicku => Kiku        a rule: these words or this phrase, in any case and only as whole words (punctuation next to them is fine), become the text after => exactly as written
     um =>                nothing after => deletes the words
     @ Tannhauser         a name or word Kiku should listen for, in every app whatever section it is in (only Parakeet Unified listens; other models ignore it)
@@ -69,7 +69,7 @@ The steps live in one plain text file, %APPDATA%\\kiku\\words.txt, which Kiku re
     > my email => paste me@example.com
     [Discord]            the lines after it apply only to this app, named as Kiku shows it; [You] is my microphone
 
-Lines before the first [App] line apply everywhere. Rules run before transforms, the general ones before an app's, and transforms in the order listed. Where rules overlap, the longest wins. Rules are fixed text: no patterns or wildcards.
+Lines before the first [App] line apply everywhere. Rules run before transforms, the general ones before an app's, and transforms in the order listed. Where rules overlap, the longest wins; a second rule for the same words in the same section is skipped. Rules are fixed text: no patterns or wildcards. A deletion takes the space before punctuation that follows it. When a rule's words start a sentence with a capital, the sentence keeps it (a replacement written all in lowercase, or after a deletion the next word, gets the capital) unless Settings → Words turns that off.
 
 Use rules for fixed swaps and deletions, such as a misheard name to its spelling, a word to an emoji, or dropping \"um\". Names and words Kiku keeps mishearing go on @ lines, which help the model hear them; a rule only changes the text afterwards, so rewriting a real word with one changes it everywhere it is said. A word still misheard can be given a higher strength, but the stronger it is, the likelier it is heard where a similar word was said; toward 4 that starts to happen. Settings → Words in Kiku chooses whether rules and transforms apply to captions (the panel, captions mode, History and Kiku's MCP server), to dictation (what Kiku types or pastes, where an app's lines apply to the app being typed into) or both; by default rules apply to both and transforms to dictation.
 
@@ -149,11 +149,13 @@ pub struct WordSettings {
     pub hotwords: bool,
     /// How strongly it listens for the words without a strength of their own.
     pub strength: f32,
+    /// A rule that swaps or deletes the capitalised start of a sentence keeps the sentence's capital.
+    pub capitals: bool,
 }
 
 impl Default for WordSettings {
     fn default() -> Self {
-        Self { rules: Scope::Both, transforms: Scope::Dictation, hotwords: true, strength: DEFAULT_STRENGTH }
+        Self { rules: Scope::Both, transforms: Scope::Dictation, hotwords: true, strength: DEFAULT_STRENGTH, capitals: true }
     }
 }
 
@@ -165,6 +167,7 @@ impl WordSettings {
             "rules" => self.rules = scope.unwrap_or(self.rules),
             "transforms" => self.transforms = scope.unwrap_or(self.transforms),
             "hotwords" => self.hotwords = value != "off",
+            "capitals" => self.capitals = value != "off",
             // 0.2.6 named its three strengths.
             "strength" => self.strength = match value {
                 "gentle" => 1.0,
@@ -177,9 +180,10 @@ impl WordSettings {
     }
 
     pub fn to_settings(&self) -> String {
-        let hotwords = if self.hotwords { "on" } else { "off" };
+        let on = |on: bool| if on { "on" } else { "off" };
+        let (hotwords, capitals) = (on(self.hotwords), on(self.capitals));
         let (rules, transforms, strength) = (self.rules.id(), self.transforms.id(), strength_text(self.strength));
-        format!("words.rules = {rules}\nwords.transforms = {transforms}\nwords.hotwords = {hotwords}\nwords.strength = {strength}\n")
+        format!("words.rules = {rules}\nwords.transforms = {transforms}\nwords.hotwords = {hotwords}\nwords.strength = {strength}\nwords.capitals = {capitals}\n")
     }
 }
 
@@ -212,7 +216,7 @@ impl Transform {
     pub(crate) fn apply(self, text: &str) -> String {
         match self {
             Transform::Lowercase => text.to_lowercase(),
-            Transform::NoTrailingPunctuation => text.trim_end().trim_end_matches(|c| ".,!?;:…。、！？".contains(c)).to_owned(),
+            Transform::NoTrailingPunctuation => text.trim_end().trim_end_matches(closes).to_owned(),
             Transform::Capitalise => match text.char_indices().find(|(_, c)| c.is_alphabetic()) {
                 Some((at, first)) => format!("{}{}{}", &text[..at], first.to_uppercase(), &text[at + first.len_utf8()..]),
                 None => text.to_owned(),
@@ -323,15 +327,11 @@ impl Words {
     /// Adds `action` at the end of everywhere's entries or of `app`'s section (made if missing); a phrase
     /// already there is refused.
     pub fn add_action(&mut self, action: &Action, app: Option<&str>) -> Result<(), String> {
-        let phrase = actions::tokens(&action.phrase);
-        let known = self.entries.iter().any(|entry| match &entry.kind {
-            Kind::Action(known) => entry.is_in(app) && actions::tokens(&known.phrase) == phrase,
-            _ => false,
-        });
-        if known {
+        let kind = Kind::Action(action.clone());
+        if self.has_same(&kind, app) {
             return Err("There is an action for those words already".into());
         }
-        self.insert_entry(action.to_line(), Kind::Action(action.clone()), app).map_err(|()| "That action can't be written to the file".into())
+        self.insert_entry(action.to_line(), kind, app).map_err(|()| "That action can't be written to the file".into())
     }
 }
 
@@ -371,14 +371,14 @@ impl Words {
     /// `text` as it reaches `output`, said by (captions) or typed into (dictation) the app labelled `app`,
     /// with the steps `settings` turn on for it.
     pub fn apply(&self, text: &str, app: &str, output: Output, settings: &WordSettings) -> String {
-        self.run(text, app, settings.rules.covers(output), settings.transforms.covers(output))
+        self.run(text, app, settings.rules.covers(output), settings.transforms.covers(output), settings.capitals)
     }
 
     /// A caption on its way to dictation (the paste shortcut): only the steps dictation has and captions lack,
     /// since the caption had the rest.
     pub fn apply_to_caption(&self, text: &str, app: &str, settings: &WordSettings) -> String {
         let only_dictation = |scope: Scope| scope == Scope::Dictation;
-        self.run(text, app, only_dictation(settings.rules), only_dictation(settings.transforms))
+        self.run(text, app, only_dictation(settings.rules), only_dictation(settings.transforms), settings.capitals)
     }
 
     /// What `text` becomes in captions and dictation, everywhere and then in each app with a section where
@@ -433,7 +433,17 @@ impl Words {
         }
         let line = if to.is_empty() { format!("{from} =>") } else { format!("{from} => {to}") };
         let rule = Kind::Rule { from, to: to.to_owned() };
+        if self.has_same(&rule, app) {
+            return Err("Those words already have a rule".into());
+        }
         self.insert_entry(line, rule, app).map_err(|()| "Those words can't be written as a rule: they hold => or # or start with @, ! or [".into())
+    }
+
+    /// Whether `app`'s section (everywhere's with `None`) has a rule for the same words or an action for the
+    /// same phrase as `kind`.
+    fn has_same(&self, kind: &Kind, app: Option<&str>) -> bool {
+        let key = once_per_section(kind).map(|(key, _)| key);
+        key.is_some() && self.entries.iter().any(|entry| entry.is_in(app) && once_per_section(&entry.kind).map(|(key, _)| key) == key)
     }
 
     /// Adds a word to listen for, unless it is listed already.
@@ -513,19 +523,19 @@ impl Words {
     fn read_lines(&mut self) {
         (self.entries, self.skipped) = (Vec::new(), Vec::new());
         let mut section: Option<String> = None;
-        let mut phrases: HashMap<(Option<String>, Vec<String>), usize> = HashMap::new();
+        let mut firsts: HashMap<(Option<String>, Once), usize> = HashMap::new();
         for (at, text) in self.lines.iter().enumerate() {
             match parse_line(text) {
                 Ok(Parsed::Nothing) => {}
                 Ok(Parsed::Section(name)) => section = Some(name),
                 Ok(Parsed::Entry(kind)) => {
-                    if let Kind::Action(action) = &kind {
-                        let phrase = (section.as_ref().map(|name| name.to_lowercase()), actions::tokens(&action.phrase));
-                        if let Some(first) = phrases.get(&phrase) {
-                            self.skipped.push((at + 1, format!("this phrase is already used on line {first}")));
+                    if let Some((key, used)) = once_per_section(&kind) {
+                        let key = (section.as_ref().map(|name| name.to_lowercase()), key);
+                        if let Some(first) = firsts.get(&key) {
+                            self.skipped.push((at + 1, format!("{used} on line {first}")));
                             continue;
                         }
-                        phrases.insert(phrase, at + 1);
+                        firsts.insert(key, at + 1);
                     }
                     self.entries.push(Entry { section: section.clone(), kind, line: at });
                 }
@@ -544,8 +554,9 @@ impl Words {
         self.index = Index::build(triggers);
     }
 
-    /// Rules, everywhere and then in `app`'s section, then transforms in the same order.
-    fn run(&self, text: &str, app: &str, rules: bool, transforms: bool) -> String {
+    /// Rules, everywhere and then in `app`'s section, then transforms in the same order; `capitals` as
+    /// [`WordSettings::capitals`].
+    fn run(&self, text: &str, app: &str, rules: bool, transforms: bool, capitals: bool) -> String {
         let scopes = [None, Some(app)];
         let mut text = text.to_owned();
         if rules {
@@ -554,7 +565,7 @@ impl Words {
                 // Longest first; a stable sort keeps the file's order between rules as long.
                 swaps.sort_by_key(|swap| std::cmp::Reverse(swap.length()));
                 if !swaps.is_empty() {
-                    text = replace(&text, &swaps);
+                    text = replace(&text, &swaps, capitals);
                 }
             }
         }
@@ -575,6 +586,22 @@ fn same_section(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// What a section may hold only once: a rule's words or an action's phrase, case and spacing aside.
+#[derive(PartialEq, Eq, Hash)]
+enum Once {
+    Rule(Vec<String>),
+    Action(Vec<String>),
+}
+
+/// What `kind` may be only once per section, and what a second one is told, before the first one's line.
+fn once_per_section(kind: &Kind) -> Option<(Once, &'static str)> {
+    match kind {
+        Kind::Rule { from, .. } => Some((Once::Rule(from.split_whitespace().map(str::to_lowercase).collect()), "these words already have a rule")),
+        Kind::Action(action) => Some((Once::Action(actions::tokens(&action.phrase)), "this phrase is already used")),
+        Kind::Word { .. } | Kind::Transform(_) => None,
     }
 }
 
@@ -626,14 +653,17 @@ fn parse_word(text: &str) -> Result<Kind, String> {
     if word.is_empty() { Err("@ needs a word after it".into()) } else { Ok(Kind::Word { word: word.to_owned(), strength }) }
 }
 
-/// The line up to a comment: a # at its start, or with spaces around it.
+/// The line up to a comment: a # at its start, or a # with spaces around it and text after it. A # ending
+/// the line is text, so `hashtag => #` swaps rather than deletes.
 pub(crate) fn without_comment(line: &str) -> &str {
     if line.trim_start().starts_with('#') {
         return "";
     }
     let bytes = line.as_bytes();
-    let comment = (1..bytes.len()).find(|&at| bytes[at] == b'#' && bytes[at - 1].is_ascii_whitespace() && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace));
-    comment.map_or(line, |at| &line[..at])
+    let starts_comment = |at: usize| {
+        bytes[at] == b'#' && bytes[at - 1].is_ascii_whitespace() && bytes.get(at + 1).is_some_and(u8::is_ascii_whitespace) && !line[at + 1..].trim().is_empty()
+    };
+    (1..bytes.len()).find(|&at| starts_comment(at)).map_or(line, |at| &line[..at])
 }
 
 /// A rule ready to match: its words as characters, and what replaces them.
@@ -677,30 +707,61 @@ impl<'a> Swap<'a> {
 }
 
 /// `text` with every match of `swaps` replaced, trying them in order at each word's start. A deletion also
-/// takes a comma right after the words and the spaces after them, or before them at the end.
-fn replace(text: &str, swaps: &[Swap]) -> String {
+/// takes a comma right after the words and the spaces after them, or the spaces and a comma before them
+/// when the line ends or punctuation follows. With `capitals`, a match that is the capitalised start of a
+/// sentence keeps the capital: on a replacement written all in lowercase, or after a deletion on the next word.
+fn replace(text: &str, swaps: &[Swap], capitals: bool) -> String {
     let text: Vec<char> = text.chars().collect();
     let mut replaced = String::with_capacity(text.len());
+    // A deleted sentence start's capital, still to go on the next word.
+    let mut capital_owed = false;
     let mut at = 0;
     while at < text.len() {
         let starts_word = at == 0 || !in_word(&text, at - 1);
         if let Some((end, to)) = swaps.iter().filter(|_| starts_word).find_map(|swap| Some((swap.match_at(&text, at)?, swap.to))) {
+            let capital = capital_owed || (capitals && text[at].is_uppercase() && starts_sentence(&replaced));
             at = end;
             if to.is_empty() {
                 at += usize::from(text.get(at) == Some(&','));
                 at += text[at..].iter().take_while(|c| c.is_whitespace()).count();
-                if at == text.len() {
-                    replaced.truncate(replaced.trim_end().len());
+                if text.get(at).is_none_or(|&c| closes(c)) {
+                    replaced.truncate(replaced.trim_end().trim_end_matches(',').trim_end().len());
                 }
+                capital_owed = capital;
             } else {
-                replaced.push_str(to);
+                match to.chars().next() {
+                    Some(first) if capital && !to.chars().any(char::is_uppercase) => replaced.extend(first.to_uppercase().chain(to.chars().skip(1))),
+                    _ => replaced.push_str(to),
+                }
+                capital_owed = false;
             }
             continue;
         }
-        replaced.push(text[at]);
+        let c = text[at];
+        if capital_owed && c.is_alphanumeric() {
+            replaced.extend(c.to_uppercase());
+            capital_owed = false;
+        } else {
+            replaced.push(c);
+        }
         at += 1;
     }
     replaced
+}
+
+/// Whether text following `before` starts a sentence: nothing but spaces comes before it, or a sentence's
+/// end and a space.
+fn starts_sentence(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    trimmed.is_empty() || (trimmed.len() < before.len() && trimmed.ends_with(|c| SENTENCE_ENDS.contains(c)))
+}
+
+/// Punctuation that ends a sentence.
+const SENTENCE_ENDS: &str = ".!?…。！？";
+
+/// Whether `c` ends a sentence or a clause: no space belongs before it.
+fn closes(c: char) -> bool {
+    SENTENCE_ENDS.contains(c) || ",;:、".contains(c)
 }
 
 /// Whether the character at `at` is part of a word: a letter or digit, or an apostrophe inside a word ("don't").
@@ -863,7 +924,7 @@ pub fn path() -> PathBuf {
 mod tests {
     use super::*;
 
-    const BOTH: WordSettings = WordSettings { rules: Scope::Both, transforms: Scope::Both, hotwords: true, strength: DEFAULT_STRENGTH };
+    const BOTH: WordSettings = WordSettings { rules: Scope::Both, transforms: Scope::Both, hotwords: true, strength: DEFAULT_STRENGTH, capitals: true };
 
     fn run(file: &str, text: &str, app: &str) -> String {
         Words::parse(file).apply(text, app, Output::Captions, &BOTH)
@@ -958,6 +1019,52 @@ mod tests {
         assert_eq!(run(file, "Um, I think, um, it's my heart um", ""), "I think, it's my ❤️");
     }
 
+    // The approved word-rules plan, part 1: a lone # ended up read as a comment, so the rule deleted.
+    #[test]
+    fn a_hash_ending_a_rule_is_its_replacement_and_a_hash_before_text_a_comment() {
+        let file = "hashtag => #\nkicku => Kiku   # a comment\n";
+        assert_eq!(run(file, "use hashtag kicku", ""), "use # Kiku");
+    }
+
+    // The approved word-rules plan, part 1: "I think um." became "I think .".
+    #[test]
+    fn a_deletion_leaves_no_space_or_comma_before_punctuation() {
+        let file = "um =>\n";
+        assert_eq!(run(file, "I think um.", ""), "I think.");
+        assert_eq!(run(file, "Is it, um?", ""), "Is it?");
+        assert_eq!(run(file, "so um , right um !", ""), "so, right!");
+        assert_eq!(run(file, "well, um", ""), "well");
+    }
+
+    // The approved word-rules plan, part 1, with the captain's "what if we add a boolean for this": a swap or
+    // deletion at a capitalised sentence start lost the capital.
+    #[test]
+    fn a_rule_at_a_capitalised_sentence_start_keeps_the_capital_while_the_setting_is_on() {
+        let file = "um =>\ncolour => color\niphone => iPhone\n";
+        assert_eq!(run(file, "Um, so we start", ""), "So we start");
+        assert_eq!(run(file, "Colour is fine. Colour too! Um, um, colour", ""), "Color is fine. Color too! Color");
+        assert_eq!(run(file, "Hello. Um, 3 days", ""), "Hello. 3 days");
+        assert_eq!(run(file, "Iphone is here", ""), "iPhone is here", "a replacement with capitals of its own is kept as written");
+        assert_eq!(run(file, "I like Colour", ""), "I like color", "mid-sentence the replacement is as written");
+        assert_eq!(run(file, "colour is fine. um, so", ""), "color is fine. so", "the heard text had no capital to keep");
+        let off = WordSettings { capitals: false, ..BOTH };
+        let words = Words::parse(file);
+        assert_eq!(words.apply("Um, so we start", "", Output::Captions, &off), "so we start");
+        assert_eq!(words.apply("Colour is fine", "", Output::Captions, &off), "color is fine");
+    }
+
+    // The approved word-rules plan, part 1: a second rule for the same words was silently ignored.
+    #[test]
+    fn a_second_rule_for_the_same_words_is_skipped_naming_the_first() {
+        let mut words = Words::parse("cat => dog\nCAT  => mouse\n[Discord]\ncat => bird\n[discord]\ncat => fish\n");
+        let skipped = |line: usize, first: usize| (line, format!("these words already have a rule on line {first}"));
+        assert_eq!(words.skipped, [skipped(2, 1), skipped(6, 4)]);
+        assert_eq!(words.apply("the cat", "", Output::Captions, &BOTH), "the dog");
+        assert_eq!(words.add_rule("Cat", "lion", None), Err("Those words already have a rule".to_owned()));
+        assert_eq!(words.add_rule("cat", "lion", Some("DISCORD")), Err("Those words already have a rule".to_owned()));
+        words.add_rule("cat", "lion", Some("Slack")).unwrap();
+    }
+
     #[test]
     fn global_entries_run_before_the_apps_and_rules_before_transforms() {
         let file = "! capitalise\nbrb => be right back.\n[Discord]\nback => there\n! no-trailing-punctuation\n[You]\n! lowercase\n";
@@ -987,7 +1094,7 @@ mod tests {
         assert_eq!(words.apply_to_caption("Hi kicku", "", &captions_only), "Hi kicku");
 
         let mut read = WordSettings::default();
-        let changed = WordSettings { rules: Scope::Dictation, transforms: Scope::Both, hotwords: false, strength: 3.2 };
+        let changed = WordSettings { rules: Scope::Dictation, transforms: Scope::Both, hotwords: false, strength: 3.2, capitals: false };
         for line in changed.to_settings().lines().chain(["words.rules = loud", "words.other = both"]) {
             let (key, value) = line.split_once(" = ").unwrap();
             read.apply_setting(key, value);

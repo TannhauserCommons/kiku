@@ -36,6 +36,7 @@ impl Renderer {
                 let choices = Scope::ALL.map(|scope| (scope.name(), scope == chosen, Action::WordScope { transforms, scope }));
                 y = renderer.draw_choice_row(label, &choices, inner, y, panel, regions)?;
             }
+            y = renderer.draw_toggle_row("Rules keep a sentence's capital", settings.capitals, Action::WordCapitals(!settings.capitals), inner, y, panel, regions)?;
             y = renderer.draw_toggle_row("Listen for @ words", settings.hotwords, Action::WordHotwords(!settings.hotwords), inner, y, panel, regions)?;
             let strength = settings.strength;
             renderer.draw_slider_row("Strength", &strength_text(strength), strength_fraction(strength), Slider::Strength, inner, y, regions)
