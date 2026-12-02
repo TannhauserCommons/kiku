@@ -4,6 +4,9 @@
 //!
 //! ```text
 //! kicku => Kiku          # whole words or a phrase, any case, become the text after => as written
+//! "$" => " $"            # in double quotes: exact characters anywhere (say$300), or text kept as written
+//! {n} percent => {n}%    # {n} is a number, put back where the replacement says
+//! ~ colou?r => color     # a pattern (regular expression), tried after the other rules
 //! @ Tannhauser           # a word to listen for
 //! @ Lull :2.5            # listened for more strongly than the rest (their strength is in settings)
 //! ! lowercase            # a transform, applied in the order listed
@@ -18,6 +21,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+mod rule;
+
+use rule::Rule;
 
 use crate::{
     actions::{
@@ -44,6 +51,9 @@ enum Piece {
 pub const HEADER: &str = "\
 # Kiku's word rules. Kiku reloads this file whenever it is saved.
 #   kicku => Kiku       these words, any case, become the text after => (nothing after it deletes them)
+#   \"$\" => \" $\"       in double quotes, exact characters anywhere (say$300 becomes say $300); on the right, spaces and # are kept
+#   {n} percent => {n}% {n} stands for a number and is put back (40 percent becomes 40%)
+#   ~ colou?r => color  a pattern (a regular expression) for what the rest can't say; $1 puts back its first group
 #   @ Tannhauser        a word to listen for, in every app (Parakeet Unified listens)
 #   @ Lull :2.5         listened for with a strength of its own (Settings → Words sets the rest's; 1.5 at first)
 #   ! lowercase         a transform: lowercase, no-trailing-punctuation or capitalise
@@ -62,6 +72,9 @@ The steps live in one plain text file, %APPDATA%\\kiku\\words.txt, which Kiku re
     # a comment; a # with spaces around it and text after it also starts a comment at the end of a rule, @ or ! line (not a > line), while a # ending the line is kept, so hashtag => # works
     kicku => Kiku        a rule: these words or this phrase, in any case and only as whole words (punctuation next to them is fine), become the text after => exactly as written
     um =>                nothing after => deletes the words
+    \"$\" => \" $\"          double quotes round the words match those exact characters anywhere, in any case, even inside a word or glued to a symbol (say$300 becomes say $300); double quotes round the replacement keep its spaces and any #; inside quotes write \\\" for a quote and \\ for a backslash; a word that really starts with a quote or ~ needs quotes
+    {n} percent => {n}%  {n} (any name in braces) matches one number as written, such as 40, 3,000 or 2.5, and goes back where the replacement says; every slot in the replacement must be in the words, and slots work in unquoted words only
+    ~ colou?r => color   a pattern, for what the rest can't say: a regular expression (Rust's syntax, in any case unless it says (?-i)) with $1, $2 or ${name} putting back what its groups matched and $$ for a dollar sign; tried on the whole line after every other rule, and skipped with a reason if it can't be read
     @ Tannhauser         a name or word Kiku should listen for, in every app whatever section it is in (only Parakeet Unified listens; other models ignore it)
     @ Lull :2.5          listened for with a strength of its own, from 0.5 to 4 (Settings → Words sets the strength of the rest, 1.5 at first)
     ! lowercase          a transform; the built-in ones are lowercase, no-trailing-punctuation and capitalise (the first letter)
@@ -69,7 +82,7 @@ The steps live in one plain text file, %APPDATA%\\kiku\\words.txt, which Kiku re
     > my email => paste me@example.com
     [Discord]            the lines after it apply only to this app, named as Kiku shows it; [You] is my microphone
 
-Lines before the first [App] line apply everywhere. Rules run before transforms, the general ones before an app's, and transforms in the order listed. Where rules overlap, the longest wins; a second rule for the same words in the same section is skipped. Rules are fixed text: no patterns or wildcards. A deletion takes the space before punctuation that follows it. When a rule's words start a sentence with a capital, the sentence keeps it (a replacement written all in lowercase, or after a deletion the next word, gets the capital) unless Settings → Words turns that off.
+Lines before the first [App] line apply everywhere. Rules run before transforms, the general ones before an app's, and transforms in the order listed. Where rules overlap, the longest wins; a second rule for the same words in the same section is skipped. Rules without quotes, {n} or ~ are fixed text with no patterns or wildcards, so prefer them and reach for the others only when needed. A space a replacement adds is dropped where one is already there and at the start or end of the line, so \"$\" => \" $\" turns say$300 into say $300 and leaves pay $5 alone. A deletion takes the space before punctuation that follows it. When a rule's words start a sentence with a capital, the sentence keeps it (a replacement written all in lowercase, or after a deletion the next word, gets the capital) unless Settings → Words turns that off.
 
 Use rules for fixed swaps and deletions, such as a misheard name to its spelling, a word to an emoji, or dropping \"um\". Names and words Kiku keeps mishearing go on @ lines, which help the model hear them; a rule only changes the text afterwards, so rewriting a real word with one changes it everywhere it is said. A word still misheard can be given a higher strength, but the stronger it is, the likelier it is heard where a similar word was said; toward 4 that starts to happen. Settings → Words in Kiku chooses whether rules and transforms apply to captions (the panel, captions mode, History and Kiku's MCP server), to dictation (what Kiku types or pastes, where an app's lines apply to the app being typed into) or both; by default rules apply to both and transforms to dictation.
 
@@ -242,6 +255,8 @@ pub enum Kind {
 pub struct Entry {
     pub section: Option<String>,
     pub kind: Kind,
+    /// A rule ready to match, if it is one that reads.
+    rule: Option<Rule>,
     /// Its line in the file, from 0.
     line: usize,
 }
@@ -426,17 +441,32 @@ impl Words {
     }
 
     /// Adds a rule turning `from` into `to`, everywhere or in `app`'s section (made at the end if missing).
+    ///
+    /// Words or a replacement the file would read as something else (holding `=>` or ` # ` and text, starting
+    /// with `@`, `!`, `[`, `~` or a quote, or with spaces at its ends) are written in quotes, which for the
+    /// words also means exact characters anywhere.
     pub fn add_rule(&mut self, from: &str, to: &str, app: Option<&str>) -> Result<(), String> {
-        let (from, to) = (from.split_whitespace().collect::<Vec<_>>().join(" "), to.trim());
+        let from = from.split_whitespace().collect::<Vec<_>>().join(" ");
         if from.is_empty() {
             return Err("A rule needs the words to replace".into());
         }
-        let line = if to.is_empty() { format!("{from} =>") } else { format!("{from} => {to}") };
-        let rule = Kind::Rule { from, to: to.to_owned() };
-        if self.has_same(&rule, app) {
-            return Err("Those words already have a rule".into());
+        // A side is tried as it is, then quoted; text that would read as a pattern, a quote or a slot is only quoted.
+        let ways = |text: &str, plain: bool| if plain { vec![text.to_owned(), rule::quote(text)] } else { vec![rule::quote(text)] };
+        let froms = ways(&from, !from.starts_with(['"', '~']) && rule::slot_names(&from).is_empty());
+        let tos = ways(to, !to.starts_with('"') && to == to.trim() && rule::slot_names(to).is_empty());
+        for (written_from, written_to) in froms.iter().flat_map(|from| tos.iter().map(move |to| (from, to))) {
+            let line = if written_to.is_empty() { format!("{written_from} =>") } else { format!("{written_from} => {written_to}") };
+            let Ok(Parsed::Entry(rule @ Kind::Rule { .. })) = parse_line(&line) else { continue };
+            let Kind::Rule { from: read_from, to: read_to } = &rule else { continue };
+            if rule::text_of(read_from) != from || rule::text_of(read_to) != to {
+                continue;
+            }
+            if self.has_same(&rule, app) {
+                return Err("Those words already have a rule".into());
+            }
+            return self.insert_entry(line, rule, app).map_err(|()| "Those words can't be written as a rule".into());
         }
-        self.insert_entry(line, rule, app).map_err(|()| "Those words can't be written as a rule: they hold => or # or start with @, ! or [".into())
+        Err("Those words can't be written as a rule".into())
     }
 
     /// Whether `app`'s section (everywhere's with `None`) has a rule for the same words or an action for the
@@ -537,7 +567,11 @@ impl Words {
                         }
                         firsts.insert(key, at + 1);
                     }
-                    self.entries.push(Entry { section: section.clone(), kind, line: at });
+                    let rule = match &kind {
+                        Kind::Rule { from, to } => Rule::new(from, to).ok(),
+                        _ => None,
+                    };
+                    self.entries.push(Entry { section: section.clone(), kind, rule, line: at });
                 }
                 Err(why) => self.skipped.push((at + 1, why)),
             }
@@ -561,9 +595,9 @@ impl Words {
         let mut text = text.to_owned();
         if rules {
             for scope in scopes {
-                let mut swaps: Vec<Swap> = self.entries.iter().filter(|e| e.is_in(scope)).filter_map(Swap::of).collect();
-                // Longest first; a stable sort keeps the file's order between rules as long.
-                swaps.sort_by_key(|swap| std::cmp::Reverse(swap.length()));
+                let mut swaps: Vec<&Rule> = self.entries.iter().filter(|e| e.is_in(scope)).filter_map(|e| e.rule.as_ref()).collect();
+                // Longest first, patterns after every other rule; a stable sort keeps the file's order between rules as long.
+                swaps.sort_by_key(|swap| (swap.is_pattern(), std::cmp::Reverse(swap.length())));
                 if !swaps.is_empty() {
                     text = replace(&text, &swaps, capitals);
                 }
@@ -599,6 +633,8 @@ enum Once {
 /// What `kind` may be only once per section, and what a second one is told, before the first one's line.
 fn once_per_section(kind: &Kind) -> Option<(Once, &'static str)> {
     match kind {
+        // Quoted text and patterns keep their spaces, which count.
+        Kind::Rule { from, .. } if from.starts_with(['"', '~']) => Some((Once::Rule(vec![from.to_lowercase()]), "these words already have a rule")),
         Kind::Rule { from, .. } => Some((Once::Rule(from.split_whitespace().map(str::to_lowercase).collect()), "these words already have a rule")),
         Kind::Action(action) => Some((Once::Action(actions::tokens(&action.phrase)), "this phrase is already used")),
         Kind::Word { .. } | Kind::Transform(_) => None,
@@ -626,12 +662,48 @@ fn parse_line(line: &str) -> Result<Parsed, String> {
         let names = Transform::ALL.map(Transform::name).join(", ");
         return Transform::named(name.trim()).map(|t| Parsed::Entry(Kind::Transform(t))).ok_or(format!("no transform \"{}\" (there are {names})", name.trim()));
     }
-    let (from, to) = line.split_once("=>").ok_or("not a rule (words => replacement), @ word, ! transform or [App]")?;
-    let from = from.split_whitespace().collect::<Vec<_>>().join(" ");
-    if from.is_empty() {
-        return Err("a rule needs words before =>".into());
-    }
-    Ok(Parsed::Entry(Kind::Rule { from, to: to.trim().to_owned() }))
+    let (from, to) = split_rule(line)?;
+    Rule::new(&from, &to)?;
+    Ok(Parsed::Entry(Kind::Rule { from, to }))
+}
+
+/// A rule line's two sides as the file keeps them: a side in double quotes is kept quoted (with `\"` and `\`
+/// its escapes), a `~` pattern is `~ ` and the pattern, and any other side is its text, the words apart by one space.
+fn split_rule(line: &str) -> Result<(String, String), String> {
+    let (from, rest) = match line.strip_prefix('"') {
+        Some(quoted) => {
+            let (text, after) = rule::parse_quoted(quoted)?;
+            let rest = after.trim_start().strip_prefix("=>").ok_or("a quoted match needs => right after its closing quote")?;
+            if text.is_empty() {
+                return Err("a quoted match needs text".into());
+            }
+            (rule::quote(&text), rest)
+        }
+        None => {
+            let (from, rest) = line.split_once("=>").ok_or("not a rule (words => replacement), @ word, ! transform or [App]")?;
+            let from = match from.trim().strip_prefix('~') {
+                Some(pattern) if pattern.trim().is_empty() => return Err("a ~ rule needs a pattern after the ~".into()),
+                Some(pattern) => format!("~ {}", pattern.trim()),
+                None => from.split_whitespace().collect::<Vec<_>>().join(" "),
+            };
+            if from.is_empty() {
+                return Err("a rule needs words before =>".into());
+            }
+            (from, rest)
+        }
+    };
+    let rest = rest.trim();
+    let to = match rest.strip_prefix('"') {
+        Some(quoted) => {
+            let (text, after) = rule::parse_quoted(quoted)?;
+            if !after.trim().is_empty() {
+                return Err("a quoted replacement can't have text after its closing quote".into());
+            }
+            if text.is_empty() { text } else { rule::quote(&text) }
+        }
+        None => rest.to_owned(),
+    };
+    Ok((from, to))
 }
 
 /// An `@` line's word, and its strength if one follows it (`:2.5`; 0.2.6's `:stronger` and `:weaker` read as
@@ -654,7 +726,7 @@ fn parse_word(text: &str) -> Result<Kind, String> {
 }
 
 /// The line up to a comment: a # at its start, or a # with spaces around it and text after it. A # ending
-/// the line is text, so `hashtag => #` swaps rather than deletes.
+/// the line is text, so `hashtag => #` swaps rather than deletes. A # inside a quoted side of a rule is text too.
 pub(crate) fn without_comment(line: &str) -> &str {
     if line.trim_start().starts_with('#') {
         return "";
@@ -663,72 +735,63 @@ pub(crate) fn without_comment(line: &str) -> &str {
     let starts_comment = |at: usize| {
         bytes[at] == b'#' && bytes[at - 1].is_ascii_whitespace() && bytes.get(at + 1).is_some_and(u8::is_ascii_whitespace) && !line[at + 1..].trim().is_empty()
     };
-    (1..bytes.len()).find(|&at| starts_comment(at)).map_or(line, |at| &line[..at])
-}
-
-/// A rule ready to match: its words as characters, and what replaces them.
-struct Swap<'a> {
-    words: Vec<Vec<char>>,
-    to: &'a str,
-}
-
-impl<'a> Swap<'a> {
-    fn of(entry: &'a Entry) -> Option<Self> {
-        match &entry.kind {
-            Kind::Rule { from, to } => Some(Swap { words: from.split_whitespace().map(|word| word.chars().collect()).collect(), to }),
-            _ => None,
-        }
-    }
-
-    fn length(&self) -> usize {
-        self.words.iter().map(Vec::len).sum::<usize>() + self.words.len()
-    }
-
-    /// Where a match starting at `start` ends: the words in any case, with whitespace between them and whole
-    /// words at both ends.
-    fn match_at(&self, text: &[char], start: usize) -> Option<usize> {
-        let mut at = start;
-        for (index, word) in self.words.iter().enumerate() {
-            if index > 0 {
-                let spaces = text[at..].iter().take_while(|c| c.is_whitespace()).count();
-                if spaces == 0 {
-                    return None;
-                }
-                at += spaces;
+    // A quote opens a side only at the line's start or right after =>, so `say "x"` and `@ "x"` hold no quotes.
+    let (mut quoted, mut side_start, mut at) = (false, true, 0);
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if quoted {
+            match byte {
+                b'\\' => at += 1,
+                b'"' => quoted = false,
+                _ => {}
             }
-            let end = at + word.len();
-            if end > text.len() || !text[at..end].iter().zip(word).all(|(&a, &b)| same_letter(a, b)) {
-                return None;
-            }
-            at = end;
+        } else if byte == b'"' && side_start {
+            (quoted, side_start) = (true, false);
+        } else if bytes[at..].starts_with(b"=>") {
+            (side_start, at) = (true, at + 1);
+        } else if at > 0 && starts_comment(at) {
+            return &line[..at];
+        } else if !byte.is_ascii_whitespace() {
+            side_start = false;
         }
-        (!in_word(text, at)).then_some(at)
+        at += 1;
     }
+    line
 }
 
-/// `text` with every match of `swaps` replaced, trying them in order at each word's start. A deletion also
-/// takes a comma right after the words and the spaces after them, or the spaces and a comma before them
-/// when the line ends or punctuation follows. With `capitals`, a match that is the capitalised start of a
-/// sentence keeps the capital: on a replacement written all in lowercase, or after a deletion on the next word.
-fn replace(text: &str, swaps: &[Swap], capitals: bool) -> String {
+/// `text` with every match of `swaps` replaced, trying them in order at each place a match may start: a
+/// word's start for whole-word rules, anywhere for quoted text and patterns. A deletion also takes a comma
+/// right after the words and the spaces after them, or the spaces and a comma before them when the line
+/// ends or punctuation follows. A space a replacement adds is dropped where one is already there or the line
+/// ends. With `capitals`, a match that is the capitalised start of a sentence keeps the capital: on a
+/// replacement written all in lowercase, or after a deletion on the next word.
+fn replace(text: &str, swaps: &[&Rule], capitals: bool) -> String {
     let text: Vec<char> = text.chars().collect();
+    let hits: Vec<rule::Hits> = swaps.iter().map(|swap| swap.hits(&text)).collect();
     let mut replaced = String::with_capacity(text.len());
     // A deleted sentence start's capital, still to go on the next word.
     let mut capital_owed = false;
     let mut at = 0;
     while at < text.len() {
         let starts_word = at == 0 || !in_word(&text, at - 1);
-        if let Some((end, to)) = swaps.iter().filter(|_| starts_word).find_map(|swap| Some((swap.match_at(&text, at)?, swap.to))) {
+        let found = swaps.iter().zip(&hits).filter(|(swap, _)| starts_word || !swap.whole_words()).find_map(|(swap, hits)| swap.match_at(&text, at, hits));
+        if let Some((end, to)) = found {
             let capital = capital_owed || (capitals && text[at].is_uppercase() && starts_sentence(&replaced));
+            let took_space_before = text[at].is_whitespace();
             at = end;
             if to.is_empty() {
                 at += usize::from(text.get(at) == Some(&','));
                 at += text[at..].iter().take_while(|c| c.is_whitespace()).count();
                 if text.get(at).is_none_or(|&c| closes(c)) {
                     replaced.truncate(replaced.trim_end().trim_end_matches(',').trim_end().len());
+                } else if took_space_before && !replaced.is_empty() && !replaced.ends_with(char::is_whitespace) {
+                    // The match took the space before it, so the words either side of it still need one.
+                    replaced.push(' ');
                 }
                 capital_owed = capital;
             } else {
+                let to = if replaced.is_empty() || replaced.ends_with(char::is_whitespace) { to.trim_start() } else { &to };
+                let to = if text.get(at).is_none_or(|c| c.is_whitespace()) { to.trim_end() } else { to };
                 match to.chars().next() {
                     Some(first) if capital && !to.chars().any(char::is_uppercase) => replaced.extend(first.to_uppercase().chain(to.chars().skip(1))),
                     _ => replaced.push_str(to),
@@ -1128,8 +1191,101 @@ mod tests {
         assert!(words.remove(&gg));
         assert!(!words.remove(&gg));
         assert!(!words.to_text().contains("gg"));
-        assert!(words.add_rule("a => b", "c", None).is_err());
         assert!(words.add_rule(" ", "c", None).is_err());
+    }
+
+    // The approved word-rules plan, part 2: Add_rule quotes text instead of refusing it.
+    #[test]
+    fn add_rule_quotes_what_the_file_would_read_as_something_else() {
+        let mut words = Words::default();
+        for (from, to) in [("a => b", "c"), ("@who", "! x"), ("say \"hi\"", "\"hi\""), ("$", " $"), ("hashtag", "#"), ("C#", "C sharp"), ("~ tilde", "x"), ("{n} kg", "{n} kilos"), ("kicku", "Kiku  # not a comment")] {
+            words.add_rule(from, to, None).unwrap();
+        }
+        assert_eq!(
+            words.to_text(),
+            "\"a => b\" => c\n\"@who\" => ! x\nsay \"hi\" => \"\\\"hi\\\"\"\n$ => \" $\"\nhashtag => #\nC# => C sharp\n\"~ tilde\" => x\n\"{n} kg\" => \"{n} kilos\"\nkicku => \"Kiku  # not a comment\"\n"
+        );
+        assert!(words.skipped.is_empty(), "{:?}", words.skipped);
+        let reread = Words::parse(&words.to_text());
+        assert_eq!(reread.entries().len(), 9);
+        assert_eq!(words.add_rule("A  =>  B", "d", None), Err("Those words already have a rule".to_owned()));
+        assert_eq!(run(&words.to_text(), "so a => b, {n} kg", ""), "so c, {n} kilos");
+    }
+
+    // The approved word-rules plan, part 2: "$" => " $" turns say$300 into say $300.
+    #[test]
+    fn quoted_words_match_exact_characters_anywhere_and_a_quoted_space_is_not_doubled() {
+        let file = "\"$\" => \" $\"\n";
+        assert_eq!(run(file, "say$300 and pay $5, then $7 or cost$", ""), "say $300 and pay $5, then $7 or cost $");
+        assert_eq!(run("\"hashtag \" => \"#\"\n", "use Hashtag kiku", ""), "use #kiku");
+        assert_eq!(run("\"colo\" => \"colou\"\n", "see COLOR and discolored", ""), "see colouR and discoloured", "any case, inside words, replacement as written");
+        assert_eq!(run("\"a  b\" => x\n", "a b, a  b", ""), "a b, x", "quoted spaces are exact");
+    }
+
+    // The approved word-rules plan, part 2: quoted text on the right keeps its spaces and #.
+    #[test]
+    fn a_quoted_replacement_keeps_its_hash_and_a_quoted_match_its_hash_too() {
+        let file = "tag => \"# \"   # a comment\n\"a # b\" => \"c # d\"  # another\n";
+        let words = Words::parse(file);
+        assert!(words.skipped.is_empty(), "{:?}", words.skipped);
+        assert_eq!(run(file, "a tag here", ""), "a # here");
+        assert_eq!(run(file, "see a # b now", ""), "see c # d now");
+    }
+
+    // The approved word-rules plan, part 2: unquoted rules behave exactly as before.
+    #[test]
+    fn plain_rules_still_leave_words_with_symbols_alone() {
+        let file = "& => and\nrock => stone\n";
+        assert_eq!(run(file, "rock & roll and R&D, rocks", ""), "stone and roll and R&D, rocks");
+    }
+
+    // The approved word-rules plan, part 2, number slots: {n} percent => {n}%.
+    #[test]
+    fn a_number_slot_carries_the_number_to_the_replacement() {
+        let file = "{n} percent => {n}%\n{n} dollars => ${n}\n";
+        assert_eq!(run(file, "about 40 percent, 2.5 percent. It was 3,000 dollars", ""), "about 40%, 2.5%. It was $3,000");
+        assert_eq!(run(file, "a40 percent and 40 percentage and forty percent", ""), "a40 percent and 40 percentage and forty percent");
+        assert_eq!(run(file, "3. percent", ""), "3. percent");
+    }
+
+    #[test]
+    fn a_slot_in_the_replacement_needs_one_in_the_words() {
+        let words = Words::parse("percent => {n}%\n{n} {n} => x\n{a}{b} => x\n{n} kg => {m} kg\ngood => fine {n\n");
+        assert_eq!(words.skipped.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(words.skipped[0].1, "{n} is in the replacement but not in the words before =>");
+        assert_eq!(words.apply("good", "", Output::Captions, &BOTH), "fine {n");
+    }
+
+    // The captain's request on the approved word-rules plan: "go full patterns while retaining ease of use".
+    #[test]
+    fn a_tilde_line_is_a_pattern_with_captures_tried_after_the_other_rules() {
+        let file = "~ (\\d+) by (\\d+) => $2×$1\n~ colou?r => hue\ncolor => shade\n";
+        assert_eq!(run(file, "3 BY 4 and Colour, color", ""), "4×3 and hue, shade");
+        assert_eq!(run("~ (?-i)ok => fine\n", "ok OK", ""), "fine OK");
+        assert_eq!(run("~ ^(\\w+), um => $1\n", "so, um um", ""), "so um");
+        assert_eq!(run("~ (?<h>\\w+)@(?<d>\\w+) => ${d} at ${h}\n", "me@home x@y", ""), "home at me y at x");
+        assert_eq!(run("~ x* => y\n", "abc", ""), "abc", "a match of nothing changes nothing");
+        assert_eq!(run("~ \\s*,\\s*um => \"\"\n", "so , um right", ""), "so right");
+    }
+
+    #[test]
+    fn a_pattern_that_does_not_compile_is_skipped_with_its_reason() {
+        let words = Words::parse("~ (open => x\n~ => x\n~ a => b\n");
+        assert_eq!(words.skipped.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [1, 2]);
+        assert!(words.skipped[0].1.starts_with("the pattern after ~ doesn't work"), "{}", words.skipped[0].1);
+        assert_eq!(words.apply("a", "", Output::Captions, &BOTH), "b");
+    }
+
+    #[test]
+    fn quoted_and_pattern_rules_are_read_or_skipped_like_other_lines() {
+        let words = Words::parse("\"open => x\n\"a\" b => c\n\"\" => c\n\"a\" => \"b\" c\n\"$\" => 1\n\"$\" => 2\n~ q => 1\n~  q => 2\n");
+        assert_eq!(words.skipped.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [1, 2, 3, 4, 6, 8]);
+        assert_eq!(words.skipped[4].1, "these words already have a rule on line 5");
+    }
+
+    #[test]
+    fn a_quoted_deletion_takes_what_a_deletion_takes() {
+        assert_eq!(run("\"-\" =>\n", "so - yes - . now-", ""), "so yes. now");
     }
 
     #[test]

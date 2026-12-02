@@ -70,7 +70,8 @@ impl Renderer {
             let copy = [("Copy instructions", Some(Icon::Copy), Action::CopyWordInstructions, Emphasis::Secondary)];
             renderer.draw_two_line_row("Ask an assistant", "How the file works, for you to add what you want", &copy, inner, y, panel, regions)
         })?;
-        let hint = "One entry a line: kicku => Kiku swaps words (nothing after => deletes them), @ Tannhauser is a word to listen for \
+        let hint = "One entry a line: kicku => Kiku swaps words (nothing after => deletes them; \"$\" => \" $\" in quotes matches exact characters and keeps spaces, \
+                    {n} percent => {n}% carries a number, ~ starts a pattern), @ Tannhauser is a word to listen for \
                     (:2.5 after it gives it a strength of its own), \
                     ! lowercase, ! no-trailing-punctuation and ! capitalise change the whole line, and [Discord] starts what applies only to Discord ([You] is your mic).";
         y = self.draw_hint(hint, content, y)?;
