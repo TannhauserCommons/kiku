@@ -1,7 +1,11 @@
 //! One word rule ready to match. A rule's two sides are kept as the file says them (`kicku`, `"$"`, `~ \d+ x`);
 //! this reads them: plain words, number slots, quoted exact text or a pattern.
 
-use regex::{Regex, RegexBuilder};
+use regex_automata::{
+    meta::{self, Regex},
+    util::syntax,
+    Input,
+};
 
 use super::{in_word, same_letter};
 use crate::actions::matching::is_sentinel;
@@ -21,6 +25,12 @@ enum Part {
     Text(Vec<char>),
     /// A number, named by the slot's name (lowercase) for the replacement to use.
     Number(String),
+}
+
+/// How many rules this thread has built, for tests that a rule is not built again.
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A pattern's compiled size may not pass this, so one bad line can't use a lot of memory.
@@ -46,15 +56,21 @@ impl PartialEq for Rule {
 impl Rule {
     /// `from` and `to` as the file keeps them: quoted text starts with `"`, a pattern with `~`.
     pub(super) fn new(from: &str, to: &str) -> Result<Rule, String> {
+        #[cfg(test)]
+        COMPILED.with(|count| count.set(count.get() + 1));
         let replacement = text_of(to);
         let find = if let Some(pattern) = from.strip_prefix('~') {
-            let pattern = RegexBuilder::new(pattern.trim()).case_insensitive(true).size_limit(PATTERN_SIZE_LIMIT).build().map_err(pattern_error)?;
+            let pattern = Regex::builder()
+                .syntax(syntax::Config::new().case_insensitive(true))
+                .configure(meta::Config::new().nfa_size_limit(Some(PATTERN_SIZE_LIMIT)))
+                .build(pattern.trim())
+                .map_err(|error| pattern_error(&error))?;
             Find::Pattern(pattern)
         } else if from.starts_with('"') {
             Find::Text(text_of(from).chars().collect())
         } else {
             let (words, names) = words_of(from)?;
-            // A quoted replacement keeps a brace it has no slot for as text, so it can hold `{label}`.
+            // A quoted replacement is not checked: a brace naming a slot of the words is filled in and any other brace stays text, so it can hold `{label}`.
             if !to.starts_with('"') {
                 for name in slot_names(&replacement) {
                     if !names.contains(&name) {
@@ -134,39 +150,38 @@ impl Rule {
     }
 
     /// What a pattern rule searches in `text`: the stretches between the markers of inline paste actions, so a
-    /// pattern can neither take a marker nor see across one. Empty for the other kinds.
+    /// pattern can neither take a marker nor match across one. Empty for the other kinds.
     pub(super) fn search(&self, text: &[char]) -> Search {
-        let mut search = Search::default();
         if !self.is_pattern() {
-            return search;
+            return Search::default();
         }
+        let line: String = text.iter().collect();
+        let mut bytes: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+        bytes.push(line.len());
+        let mut stretches = Vec::new();
         let mut start = 0;
         for stretch in text.split(|&c| is_sentinel(c)) {
             if !stretch.is_empty() {
-                let line: String = stretch.iter().collect();
-                let mut bytes: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
-                bytes.push(line.len());
-                search.stretches.push(Stretch { start, line, bytes });
+                stretches.push(start..start + stretch.len());
             }
             start += stretch.len() + 1;
         }
-        search
+        Search { line, bytes, stretches, found: None }
     }
 }
 
-/// What a pattern looks through in one line.
+/// What a pattern looks through in one line. The pattern reads the whole line, markers included, but only
+/// matches inside a stretch between markers: `^` and `$` are the line's real edges, so a paste neither ends
+/// a stretch's text for them nor starts a new line.
 #[derive(Default)]
 pub(super) struct Search {
-    stretches: Vec<Stretch>,
+    line: String,
+    /// The byte each character starts at, then the line's length.
+    bytes: Vec<usize>,
+    /// The characters between markers.
+    stretches: Vec<std::ops::Range<usize>>,
     /// The first match found from a place on, so a line is not searched again for each character.
     found: Option<(usize, Option<Hit>)>,
-}
-
-/// Text between markers: where it starts in the line, and the byte each of its characters starts at, then its length.
-struct Stretch {
-    start: usize,
-    line: String,
-    bytes: Vec<usize>,
 }
 
 /// A match: where it starts and ends in the line, and what replaces it.
@@ -184,27 +199,32 @@ impl Search {
 
     /// The first match of more than nothing starting at or after `from`.
     fn next_hit(&self, pattern: &Regex, replacement: &str, from: usize) -> Option<Hit> {
-        for stretch in self.stretches.iter().filter(|stretch| stretch.start + stretch.bytes.len() > from) {
-            let char_at = |byte: usize| stretch.bytes.binary_search(&byte).unwrap_or_else(|next| next);
-            let mut local = from.saturating_sub(stretch.start);
-            while local < stretch.bytes.len() - 1 {
-                let Some(captures) = pattern.captures_at(&stretch.line, stretch.bytes[local]) else { break };
-                let Some(found) = captures.get(0) else { break };
+        let mut captures = pattern.create_captures();
+        for stretch in self.stretches.iter().filter(|stretch| stretch.end > from) {
+            let char_at = |byte: usize| self.bytes.binary_search(&byte).unwrap_or_else(|next| next);
+            let mut local = from.max(stretch.start);
+            while local < stretch.end {
+                let input = Input::new(&self.line).range(self.bytes[local]..self.bytes[stretch.end]);
+                pattern.search_captures(&input, &mut captures);
+                let Some(found) = captures.get_match() else { break };
                 if found.is_empty() {
                     local = char_at(found.start()) + 1;
                     continue;
                 }
                 let mut replaced = String::new();
-                captures.expand(replacement, &mut replaced);
-                return Some((stretch.start + char_at(found.start()), stretch.start + char_at(found.end()), replaced));
+                captures.interpolate_string_into(&self.line, replacement, &mut replaced);
+                return Some((char_at(found.start()), char_at(found.end()), replaced));
             }
         }
         None
     }
 }
 
-fn pattern_error(error: regex::Error) -> String {
-    let reason = error.to_string();
+fn pattern_error(error: &meta::BuildError) -> String {
+    let reason = match error.syntax_error() {
+        Some(syntax) => syntax.to_string(),
+        None => error.to_string(),
+    };
     format!("the pattern after ~ doesn't work: {}", reason.lines().last().unwrap_or(&reason).trim_start_matches("error: "))
 }
 

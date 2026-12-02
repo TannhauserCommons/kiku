@@ -38,6 +38,8 @@ mod macros_phase3_tests;
 #[cfg(test)]
 mod triggers_tests;
 #[cfg(test)]
+mod words_tests;
+#[cfg(test)]
 mod keys_tests;
 mod rows;
 mod scene;
@@ -777,9 +779,7 @@ impl Window {
                     drop(captions);
                     let caption = first.and_then(|line| self.caption(line));
                     let app = first.zip(caption.as_ref()).map(|(line, caption)| self.words_app(line.section, caption));
-                    // A selection starting on a named line takes its name too.
-                    let name = caption.as_ref().and_then(Caption::label).map_or(String::new(), |label| format!("{label}:"));
-                    let text = text.trim().strip_prefix(&name).unwrap_or(&text).trim_start().to_owned();
+                    let text = without_speaker(&text, caption.as_ref().and_then(Caption::label));
                     self.open_correction(&text, app.unwrap_or_else(|| YOU.into()));
                 }
             }
@@ -1371,8 +1371,7 @@ impl Window {
         self.settings.open(self.hwnd);
         self.perform(Action::ShowTab(Tab::Words));
         let view = &mut self.settings.view;
-        view.correction = Correction { app: Some(app), ..Correction::default() };
-        view.correction.heard.set(heard.trim());
+        view.correction = correction_for(heard, app);
         view.typing_word = Some(WordBox::Fix);
         view.scrolls.insert(ScrollArea::Settings, Scroll::at_top());
         self.redraw();
@@ -2927,6 +2926,21 @@ fn give_back(hwnd: HWND, lent: &mut Option<Lent>) {
     {
         log::write(format!("couldn't put the clipboard back: {error}"));
     }
+}
+
+/// The correction card for `heard` from a line of `app`. The words are as selected, spaces included: a
+/// rule's words may start or end with one.
+fn correction_for(heard: &str, app: String) -> Correction {
+    let mut correction = Correction { app: Some(app), ..Correction::default() };
+    correction.heard.set(heard);
+    correction
+}
+
+/// A selection as the correction card starts it: a selection that begins on a named line loses that speaker's
+/// label and the colon and space after it, and nothing else, so the selected spaces stay.
+fn without_speaker(text: &str, label: Option<&str>) -> String {
+    let rest = label.and_then(|label| text.strip_prefix(label)?.strip_prefix(':'));
+    rest.map_or(text, |rest| rest.strip_prefix(' ').unwrap_or(rest)).to_owned()
 }
 
 fn plain_error(error: &dyn std::error::Error) -> String {

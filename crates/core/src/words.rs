@@ -73,8 +73,8 @@ The steps live in one plain text file, %APPDATA%\\kiku\\words.txt, which Kiku re
     kicku => Kiku        a rule: these words or this phrase, in any case and only as whole words (punctuation next to them is fine), become the text after => exactly as written
     um =>                nothing after => deletes the words
     \"$\" => \" $\"          double quotes round the words match those exact characters anywhere, in any case, even inside a word or glued to a symbol (say$300 becomes say $300); double quotes round the replacement keep its spaces and any #; inside quotes write \\\" for a quote and \\\\ for a backslash; a word that really starts with a quote or ~ needs quotes
-    {n} percent => {n}%  {n} (any name in braces) matches one number as written, such as 40, 3,000 or 2.5, and goes back where the replacement says; every slot in the replacement must be in the words, and slots work in unquoted words only
-    ~ colou?r => color   a pattern, for what the rest can't say: a regular expression (Rust's syntax, in any case unless it says (?-i)) with $1, $2 or ${name} putting back what its groups matched and $$ for a dollar sign; tried on the whole line after every other rule, and skipped with a reason if it can't be read
+    {n} percent => {n}%  {n} (any name in braces) matches one number as written, such as 40, 3,000 or 2.5, and goes back where the replacement says; every slot in an unquoted replacement must be in the words, and slots work in unquoted words only, and a quoted replacement still puts back the numbers the words bound (\"{n}\" is the number) and keeps any other brace as text
+    ~ colou?r => color   a pattern, for what the rest can't say: a regular expression (Rust's syntax, in any case unless it says (?-i)) with $1, $2 or ${name} putting back what its groups matched and $$ for a dollar sign; ^ and $ are the start and end of the whole line; tried after every other rule where both can match at the same place in the line, and skipped with a reason if it can't be read
     @ Tannhauser         a name or word Kiku should listen for, in every app whatever section it is in (only Parakeet Unified listens; other models ignore it)
     @ Lull :2.5          listened for with a strength of its own, from 0.5 to 4 (Settings → Words sets the strength of the rest, 1.5 at first)
     ! lowercase          a transform; the built-in ones are lowercase, no-trailing-punctuation and capitalise (the first letter)
@@ -277,6 +277,18 @@ pub struct Words {
     pub skipped: Vec<(usize, String)>,
     /// The voice actions, looked up when dictating.
     index: Index<Action>,
+    /// Each rule line as last read with its compiled rule, so reading again compiles only what changed.
+    compiled: Compiled,
+}
+
+/// Rule lines by their text. Never part of what makes two files equal.
+#[derive(Clone, Default)]
+struct Compiled(HashMap<String, (Kind, Rule)>);
+
+impl PartialEq for Compiled {
+    fn eq(&self, _: &Compiled) -> bool {
+        true
+    }
 }
 
 /// Counts only: the lines can hold snippet text.
@@ -459,7 +471,7 @@ impl Words {
         let tos = ways(to, !to.starts_with('"') && to == to.trim() && rule::slot_names(to).is_empty());
         for (written_from, written_to) in froms.iter().flat_map(|from| tos.iter().map(move |to| (from, to))) {
             let line = if written_to.is_empty() { format!("{written_from} =>") } else { format!("{written_from} => {written_to}") };
-            let Ok(Parsed::Entry(rule @ Kind::Rule { .. }, _)) = parse_line(&line) else { continue };
+            let Ok(Parsed::Entry(rule @ Kind::Rule { .. }, compiled)) = parse_line(&line) else { continue };
             let Kind::Rule { from: read_from, to: read_to } = &rule else { continue };
             if rule::text_of(read_from) != from || rule::text_of(read_to) != to {
                 continue;
@@ -467,7 +479,9 @@ impl Words {
             if self.has_same(&rule, app) {
                 return Err("Those words already have a rule".into());
             }
-            return self.insert_entry(line, rule, app).map_err(|()| "Those words can't be written as a rule".into());
+            // The line was just read as this rule, so it is inserted as it is, with the rule already compiled.
+            self.insert(line, compiled.map(|compiled| (rule, compiled)), app);
+            return Ok(());
         }
         Err("Those words can't be written as a rule".into())
     }
@@ -518,8 +532,8 @@ impl Words {
     /// Inserts `line` if it reads back as `kind`, which rules out text the file's format would read otherwise.
     fn insert_entry(&mut self, line: String, kind: Kind, app: Option<&str>) -> Result<(), ()> {
         match parse_line(&line) {
-            Ok(Parsed::Entry(read, _)) if read == kind => {
-                self.insert(line, app);
+            Ok(Parsed::Entry(read, rule)) if read == kind => {
+                self.insert(line, rule.map(|rule| (read, rule)), app);
                 Ok(())
             }
             _ => Err(()),
@@ -528,19 +542,17 @@ impl Words {
 
     /// Puts `line` after the last entry of `app`'s section, or of the lines before any section; a missing
     /// section is added at the end.
-    fn insert(&mut self, line: String, app: Option<&str>) {
+    fn insert(&mut self, line: String, compiled: Option<(Kind, Rule)>, app: Option<&str>) {
+        // Only headers are read here: a pattern elsewhere in the file is not compiled again.
         let headers: Vec<(usize, Option<String>)> = std::iter::once((0, None))
-            .chain(self.lines.iter().enumerate().filter_map(|(at, text)| match parse_line(text) {
-                Ok(Parsed::Section(name)) => Some((at + 1, Some(name))),
-                _ => None,
-            }))
+            .chain(self.lines.iter().enumerate().filter_map(|(at, text)| section_header(text).map(|name| (at + 1, Some(name)))))
             .collect();
         let Some(index) = headers.iter().rposition(|(_, name)| same_section(name.as_deref(), app)) else {
             if self.lines.last().is_some_and(|last| !last.trim().is_empty()) {
                 self.lines.push(String::new());
             }
-            self.lines.extend([format!("[{}]", app.unwrap_or_default()), line]);
-            return self.read_lines();
+            self.lines.extend([format!("[{}]", app.unwrap_or_default()), line.clone()]);
+            return self.read_lines_with(compiled.map(|compiled| (line, compiled)));
         };
         let (start, end) = (headers[index].0, headers.get(index + 1).map_or(self.lines.len(), |&(next, _)| next - 1));
         let last_entry = self.entries.iter().map(|entry| entry.line).rfind(|line| (start..end).contains(line));
@@ -549,16 +561,28 @@ impl Words {
         if at < self.lines.len() && self.lines[at].trim_start().starts_with('[') {
             self.lines.insert(at, String::new());
         }
-        self.lines.insert(at, line);
-        self.read_lines();
+        self.lines.insert(at, line.clone());
+        self.read_lines_with(compiled.map(|compiled| (line, compiled)));
     }
 
     fn read_lines(&mut self) {
+        self.read_lines_with(None);
+    }
+
+    /// Reads `lines` again. A rule line that was an entry before, and `added`, a line just validated, keep
+    /// the rule already compiled for them instead of compiling every pattern in the file again.
+    fn read_lines_with(&mut self, added: Option<(String, (Kind, Rule))>) {
+        let mut known = std::mem::take(&mut self.compiled).0;
+        known.extend(added);
         (self.entries, self.skipped) = (Vec::new(), Vec::new());
         let mut section: Option<String> = None;
         let mut firsts: HashMap<(Option<String>, Once), usize> = HashMap::new();
         for (at, text) in self.lines.iter().enumerate() {
-            match parse_line(text) {
+            let parsed = match known.get(text) {
+                Some((kind, rule)) => Ok(Parsed::Entry(kind.clone(), Some(rule.clone()))),
+                None => parse_line(text),
+            };
+            match parsed {
                 Ok(Parsed::Nothing) => {}
                 Ok(Parsed::Section(name)) => section = Some(name),
                 Ok(Parsed::Entry(kind, rule)) => {
@@ -585,6 +609,7 @@ impl Words {
             _ => None,
         });
         self.index = Index::build(triggers);
+        self.compiled = Compiled(self.entries.iter().filter_map(|entry| Some((self.lines[entry.line].clone(), (entry.kind.clone(), entry.rule.clone()?)))).collect());
     }
 
     /// Rules, everywhere and then in `app`'s section, then transforms in the same order; `capitals` as
@@ -595,7 +620,7 @@ impl Words {
         if rules {
             for scope in scopes {
                 let mut swaps: Vec<&Rule> = self.entries.iter().filter(|e| e.is_in(scope)).filter_map(|e| e.rule.as_ref()).collect();
-                // Longest first, a rule with number slots after a fixed one as long, patterns after every other rule; a stable sort keeps the file's order between the rest.
+                // Longest first, a rule with number slots after a fixed one as long, patterns after every other rule; a stable sort keeps the file's order between the rest. The order only settles rules that can match at the same place: the text is read left to right, so a pattern starting earlier still wins over a fixed rule starting later.
                 swaps.sort_by_key(|swap| (swap.is_pattern(), std::cmp::Reverse(swap.length()), swap.has_slots()));
                 if !swaps.is_empty() {
                     text = replace(&text, &swaps, capitals);
@@ -642,6 +667,17 @@ fn once_per_section(kind: &Kind) -> Option<(Once, &'static str)> {
 }
 
 /// A line of the file, or why it can't be read.
+/// The app a `[App]` line names, read without compiling any rule.
+fn section_header(line: &str) -> Option<String> {
+    if !line.trim_start().starts_with('[') {
+        return None;
+    }
+    match parse_line(line) {
+        Ok(Parsed::Section(name)) => Some(name),
+        _ => None,
+    }
+}
+
 fn parse_line(line: &str) -> Result<Parsed, String> {
     // Read before comments and rules: a snippet's text may hold ` # ` and `=>`.
     if let Some(action) = line.trim().strip_prefix('>') {
@@ -668,7 +704,7 @@ fn parse_line(line: &str) -> Result<Parsed, String> {
     Ok(Parsed::Entry(Kind::Rule { from, to }, Some(rule)))
 }
 
-/// A rule line's two sides as the file keeps them: a side in double quotes is kept quoted (with `\"` and `\`
+/// A rule line's two sides as the file keeps them: a side in double quotes is kept quoted (with `\"` and `\\`
 /// its escapes), a `~` pattern is `~ ` and the pattern, and any other side is its text, the words apart by one space.
 fn split_rule(line: &str) -> Result<(String, String), String> {
     let (from, rest) = match line.strip_prefix('"') {
@@ -742,21 +778,22 @@ fn starts_comment(line: &str, at: usize) -> bool {
 }
 
 /// [`without_comment`] for a rule, whose quoted sides may hold a #. A quote opens a side only at the line's
-/// start or right after `=>`, so `say "x"` holds no quotes.
+/// start or right after the first `=>`, the one that separates the sides, so `say "x"` holds no quotes and
+/// neither does a replacement like `prefix => "x` after it.
 fn rule_without_comment(line: &str) -> &str {
     if line.trim_start().starts_with('#') {
         return "";
     }
-    let (mut quoted, mut side_start, mut escaped) = (false, true, false);
+    let (mut quoted, mut side_start, mut escaped, mut separated) = (false, true, false, false);
     let mut chars = line.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         if quoted {
             (quoted, escaped) = (escaped || c != '"', !escaped && c == '\\');
         } else if c == '"' && side_start {
             (quoted, side_start) = (true, false);
-        } else if c == '=' && chars.peek().is_some_and(|&(_, next)| next == '>') {
+        } else if c == '=' && !separated && chars.peek().is_some_and(|&(_, next)| next == '>') {
             chars.next();
-            side_start = true;
+            (side_start, separated) = (true, true);
         } else if at > 0 && starts_comment(line, at) {
             return &line[..at];
         } else if !c.is_whitespace() {
@@ -1390,6 +1427,35 @@ mod tests {
     fn a_number_slot_does_not_start_inside_a_number() {
         let file = "{n} dollars => ${n}\n";
         assert_eq!(run(file, "ABC3.5 dollars, 1,000.5 dollars, 3.5 dollars", ""), "ABC3.5 dollars, $1,000.5, $3.5");
+    }
+
+    // The review of the approved word-rules plan, part 2: a plain rule's second arrow starts no quoted side.
+    #[test]
+    fn a_second_arrow_in_a_plain_rule_is_text_and_cannot_output_a_comment() {
+        let words = Words::parse("tag => prefix => \"x # note\nhi => \"a # b\" # comment\n");
+        assert!(words.skipped.is_empty(), "{:?}", words.skipped);
+        assert_eq!(words.entries()[0].kind, Kind::Rule { from: "tag".into(), to: "prefix => \"x".into() });
+        assert_eq!(words.apply("tag hi", "", Output::Captions, &BOTH), "prefix => \"x a # b");
+    }
+
+    // The review of the approved word-rules plan, part 2: an addition compiles itself, never the rest of the file.
+    #[test]
+    fn adding_removing_and_reading_again_compile_only_what_changed() {
+        use rule::COMPILED;
+        let mut words = Words::parse("~ a+ => x\n~ b+ => y\n[Discord]\n~ c+ => z\nhello => hi\n");
+        let built = || COMPILED.with(|count| count.replace(0));
+        built();
+        words.add_rule("cat", "dog", None).unwrap();
+        assert_eq!(built(), 1, "one rule compiled to check the new line, none again for the others");
+        words.add_rule("cat", "dog", Some("Slack")).unwrap();
+        assert_eq!(built(), 1, "also into a section made at the end");
+        words.add_action(&Action::press("select all", "ctrl+a").unwrap(), Some("Discord")).unwrap();
+        words.add_word("Kiku").unwrap();
+        assert_eq!(built(), 0);
+        let hello = words.entries().iter().find(|e| matches!(&e.kind, Kind::Rule { from, .. } if from == "hello")).unwrap().clone();
+        assert!(words.remove(&hello));
+        assert_eq!(built(), 0);
+        assert_eq!(words.apply("aaa cat", "", Output::Captions, &BOTH), "x dog");
     }
 
     // The review of the approved word-rules plan, part 2: the instructions show \\ for a backslash.

@@ -447,3 +447,33 @@ fn p2_a_rules_capital_follows_the_setting_in_captions_and_dictation_alike() {
     assert_eq!(words.apply("Um, colour", "", Output::Captions, &settings()), "Color");
     assert_eq!(words.apply("Um, colour", "", Output::Captions, &off), "color");
 }
+
+#[test]
+fn p3_a_capture_beside_an_inline_snippet_cannot_repeat_its_paste() {
+    // A pattern whose group could take the snippet's marker would write the paste twice; its search stops at the marker.
+    let words = Words::parse("> sig => paste Regards\n~ (?<a>\\S+) now => $a $a\n");
+    assert!(words.skipped.is_empty(), "{:?}", words.skipped);
+    assert_eq!(plan(&words, &["go sig now"], "Notepad"), vec![paste("go Regards now ")]);
+    assert_eq!(plan(&words, &["go now"], "Notepad"), vec![paste("go go ")]);
+    let shown = words.preview("go sig now", &settings());
+    let dictation = shown.iter().find(|(name, _)| name == "Dictation").unwrap();
+    assert_eq!(dictation.1, "go [sig] now");
+    let caption = shown.iter().find(|(name, _)| name == "Captions").unwrap();
+    assert_eq!(caption.1, "go sig sig", "in captions the phrase is only text, so a group may take it");
+}
+
+// The captain's answer on `^` and `$`: only the line's real edges, so a paste neither starts nor ends a line for a pattern.
+#[test]
+fn p4_a_pattern_anchor_means_the_real_line_edge_beside_an_inline_snippet() {
+    let words = Words::parse("> sig => paste Regards\n~ ^\\s*now => later\n~ thanks\\s*$ => cheers\n");
+    assert!(words.skipped.is_empty(), "{:?}", words.skipped);
+    assert_eq!(plan(&words, &["thanks sig now"], "Notepad"), vec![paste("thanks Regards now ")]);
+    let shown = words.preview("thanks sig now", &settings());
+    let dictation = shown.iter().find(|(name, _)| name == "Dictation").unwrap();
+    assert_eq!(dictation.1, "thanks [sig] now");
+    let caption = shown.iter().find(|(name, _)| name == "Captions").unwrap();
+    assert_eq!(caption.1, "thanks sig now", "as in dictation, not at the line's edges");
+    // The real edges still match, on either side of the paste.
+    assert_eq!(plan(&words, &["now sig thanks"], "Notepad"), vec![paste("later Regards cheers ")]);
+    assert_eq!(words.preview("now sig thanks", &settings()).iter().find(|(name, _)| name == "Captions").unwrap().1, "later sig cheers");
+}
