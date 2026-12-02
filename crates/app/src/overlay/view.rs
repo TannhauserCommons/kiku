@@ -153,6 +153,8 @@ pub enum Action {
     WordScope { transforms: bool, scope: Scope },
     /// Whether the model listens for the file's `@` words.
     WordHotwords(bool),
+    /// Whether a rule at a capitalised sentence start keeps the capital.
+    WordCapitals(bool),
     /// Has a word listened for as strongly as the rest again, by its place in the file's entries.
     ResetWordStrength(usize),
     /// Adds the word typed in the Words tab's "Listen for a word" box.

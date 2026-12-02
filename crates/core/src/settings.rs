@@ -432,7 +432,7 @@ mod tests {
             voices_apps: false,
             voices_mic: true,
             voices_across_apps: true,
-            words: WordSettings { rules: crate::words::Scope::Captions, transforms: crate::words::Scope::Both, hotwords: false, strength: 1.0 },
+            words: WordSettings { rules: crate::words::Scope::Captions, transforms: crate::words::Scope::Both, hotwords: false, strength: 1.0, capitals: false },
             engine_where: EngineWhere::Host,
             engine_host: "kiku://studio:7300/#ab.cd".into(),
             host_on: true,

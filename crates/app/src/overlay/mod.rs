@@ -728,6 +728,10 @@ impl Window {
                 self.controls.words.set_settings(WordSettings { hotwords: on, ..self.controls.words.settings() });
                 self.save_settings();
             }
+            Action::WordCapitals(on) => {
+                self.controls.words.set_settings(WordSettings { capitals: on, ..self.controls.words.settings() });
+                self.save_settings();
+            }
             Action::ResetWordStrength(index) => self.set_word_strength(index, None),
             Action::RemoveWordEntry(index) => {
                 let words = self.controls.words.words();

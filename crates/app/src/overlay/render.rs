@@ -2802,6 +2802,8 @@ fn tooltip(action: Action, panel: &Panel) -> Option<String> {
         }
         Action::WordHotwords(true) => "Help Parakeet Unified hear the @ words; it decodes a little slower while there are any".into(),
         Action::WordHotwords(false) => "Decode as if there were no @ words".into(),
+        Action::WordCapitals(true) => "A rule at a sentence start keeps its capital: Um, so we start becomes So we start".into(),
+        Action::WordCapitals(false) => "Rules give their text exactly as written, even at a sentence start".into(),
         Action::ResetWordStrength(_) => "Listen for it as strongly as the other @ words again".into(),
         Action::AddWord => "Listen out for this word from the next phrase".into(),
         Action::RemoveWordEntry(_) => "Take it out of the file".into(),
