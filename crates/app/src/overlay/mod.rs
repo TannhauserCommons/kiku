@@ -80,7 +80,7 @@ use windows::{
                 GetWindowRect, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, SetForegroundWindow, SetTimer,
                 SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
                 GWLP_USERDATA, GWL_EXSTYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, MSG,
-                SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+                SPI_GETWORKAREA, WM_RENDERFORMAT, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO,
                 WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_ENDSESSION, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WNDPROC, CS_DBLCLKS, WM_NCMOUSEMOVE, WM_SETCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, GetCursorPos, LoadCursorW, SetCursor, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP,
                 WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -155,9 +155,12 @@ const REBIND_TIMER: usize = 5;
 const REBIND_MS: u32 = 10_000;
 /// Pasting what you said again within this long reaches one line further back.
 const GROW_WITHIN: Duration = Duration::from_secs(5);
-/// Gives the clipboard back after a paste, once the app has had time to read it, even behind a long erase.
+/// Gives the clipboard back after a paste: soon after the app in front reads it, else after the longer
+/// wait, which covers a reader that can't be told apart, a paste of files and a long erase before the paste.
 const CLIPBOARD_TIMER: usize = 6;
 const CLIPBOARD_MS: u32 = 1000;
+/// Some apps read the clipboard twice for one paste; this is how long they get after the first read.
+const CLIPBOARD_READ_MS: u32 = 100;
 /// Runs the next of several dictation steps once the app has had time to read the last paste.
 const STEP_TIMER: usize = 11;
 const STEP_MS: u32 = 150;
@@ -196,6 +199,8 @@ struct Typed {
 /// What was on the clipboard before a paste borrowed it.
 struct Lent {
     contents: clipboard::Contents,
+    /// The paste's text, handed to whoever reads the placeholder; None for a paste of files.
+    text: Option<String>,
     /// The clipboard's sequence number once the paste's text was on it; a new one means something was copied since.
     sequence: u32,
 }
@@ -535,6 +540,7 @@ impl Window {
             WM_GETMINMAXINFO => self.limit_size(lparam),
             WM_TIMER if wparam.0 == METER_TIMER => self.update_meters(),
             WM_TIMER if wparam.0 == REBIND_TIMER => self.finish_rebinding(None),
+            WM_RENDERFORMAT => self.render_lent(),
             WM_TIMER if wparam.0 == CLIPBOARD_TIMER => self.give_back_clipboard(),
             WM_TIMER if wparam.0 == STEP_TIMER => {
                 unsafe { KillTimer(Some(self.hwnd), STEP_TIMER).ok() }.unwrap_or_default();
@@ -1834,9 +1840,18 @@ impl Window {
     /// Pastes `text` through the clipboard after taking back `erase`: one paste, where typing it
     /// would send every character as keystrokes that each app and keyboard hook has to work through.
     fn paste(&mut self, erase: Option<keys::Erase>, text: &str) -> Result<()> {
-        lend_clipboard(self.hwnd, &mut self.lent, |hwnd| clipboard::lend(hwnd, text))?;
+        lend_text(self.hwnd, &mut self.lent, text)?;
         keys::paste(erase);
         Ok(())
+    }
+
+    /// Gives the program reading the clipboard the paste's text; once the app in front has it, the
+    /// clipboard is given back shortly after.
+    fn render_lent(&mut self) {
+        let Some(text) = self.lent.as_ref().and_then(|lent| lent.text.as_deref()) else { return };
+        if clipboard::render(text) {
+            unsafe { SetTimer(Some(self.hwnd), CLIPBOARD_TIMER, CLIPBOARD_READ_MS, None) };
+        }
     }
 
     /// Puts back what was on the clipboard before a paste, unless something has been copied since.
@@ -2912,8 +2927,18 @@ fn lend_clipboard(hwnd: HWND, lent: &mut Option<Lent>, put: impl FnOnce(HWND) ->
         None => clipboard::contents(hwnd),
     };
     let put = put(hwnd);
-    *lent = Some(Lent { contents, sequence: unsafe { GetClipboardSequenceNumber() } });
+    *lent = Some(Lent { contents, text: None, sequence: unsafe { GetClipboardSequenceNumber() } });
     unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER, CLIPBOARD_MS, None) };
+    put
+}
+
+/// Lends the clipboard to a paste of `text`: a placeholder that [`Window::render_lent`] fills in when a
+/// program reads it, so the clipboard can be given back right after the app in front has.
+fn lend_text(hwnd: HWND, lent: &mut Option<Lent>, text: &str) -> Result<()> {
+    let put = lend_clipboard(hwnd, lent, clipboard::lend_delayed);
+    if let Some(lent) = lent {
+        lent.text = Some(text.to_owned());
+    }
     put
 }
 
