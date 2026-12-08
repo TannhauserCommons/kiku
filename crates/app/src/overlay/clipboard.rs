@@ -8,7 +8,8 @@ use windows::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+                CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetOpenClipboardWindow, IsClipboardFormatAvailable,
+                OpenClipboard,
                 RegisterClipboardFormatW, SetClipboardData,
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
@@ -18,6 +19,7 @@ use windows::{
                 CF_UNICODETEXT,
             },
         },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
     },
 };
 
@@ -49,6 +51,40 @@ pub fn copy_private(owner: HWND, text: &str) -> Result<()> {
 /// Puts `text` on the clipboard for a paste, kept out of clipboard history.
 pub fn lend(owner: HWND, text: &str) -> Result<()> {
     replace(owner, &[vec![text_format(text)], private_marks()].concat())
+}
+
+/// Puts a placeholder for the text of a paste on the clipboard, kept out of clipboard history. The text is
+/// handed over by [`render`] when a program reads it, which is how the paste is seen to be read.
+pub fn lend_delayed(owner: HWND) -> Result<()> {
+    unsafe {
+        OpenClipboard(Some(owner))?;
+        let placed = EmptyClipboard().and_then(|()| {
+            // A delayed format's success is a null handle, which the bindings report as an error with no code.
+            SetClipboardData(CF_UNICODETEXT.0 as u32, None).map(|_| ()).or_else(|error| if error.code().is_ok() { Ok(()) } else { Err(error) })?;
+            private_marks().iter().try_for_each(|(format, bytes)| place(*format, bytes))
+        });
+        let _ = CloseClipboard();
+        placed
+    }
+}
+
+/// Hands `text` to the program reading the placeholder from [`lend_delayed`]; called while that read waits on
+/// the owner's WM_RENDERFORMAT, with the clipboard already open. True when the reader owns the window in front.
+pub fn render(text: &str) -> bool {
+    let (format, bytes) = text_format(text);
+    let _ = unsafe { place(format, &bytes) };
+    reader_in_front()
+}
+
+/// Whether the program reading the open clipboard owns the window in front.
+fn reader_in_front() -> bool {
+    let process = |window: HWND| {
+        let mut id = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut id)) };
+        id
+    };
+    let (Ok(reader), front) = (unsafe { GetOpenClipboardWindow() }, unsafe { GetForegroundWindow() }) else { return false };
+    !front.is_invalid() && process(reader) == process(front)
 }
 
 /// Puts `files` on the clipboard as files for a paste, kept out of clipboard history.
@@ -156,4 +192,75 @@ pub fn files(files: &[PathBuf]) -> Vec<u8> {
     let backslash = |unit: u16| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit };
     let paths = files.iter().flat_map(|file| file.as_os_str().encode_wide().map(backslash).chain([0])).chain([0]);
     header.chain(paths.flat_map(u16::to_le_bytes)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::{
+        System::DataExchange::GetClipboardSequenceNumber,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW, HWND_MESSAGE, MSG, PM_REMOVE,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_RENDERFORMAT, WNDCLASSW,
+        },
+    };
+    use std::{cell::Cell, sync::mpsc, time::Duration};
+
+    thread_local!(static RENDERED: Cell<u32> = const { Cell::new(0) });
+
+    unsafe extern "system" fn proc(window: HWND, message: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+        if message == WM_RENDERFORMAT {
+            RENDERED.set(RENDERED.get() + 1);
+            assert!(!render("dictated line"), "the reader is this test, not the window in front");
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// Lending leaves the text unrendered until a program reads it, and rendering it does not change the
+    /// clipboard's sequence number, which the give-back checks to tell that something was copied since.
+    #[test]
+    fn lent_text_is_rendered_on_read_without_a_new_sequence() {
+        let class = w!("kiku-clipboard-test");
+        let window = unsafe {
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() });
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, class, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        let before = contents(window);
+        lend_delayed(window).unwrap();
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+
+        let (done, heard) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // The clipboard owner's thread must pump messages, so another thread reads, as another process would.
+            let mut text = None;
+            for _ in 0..50 {
+                if unsafe { OpenClipboard(None) }.is_ok() {
+                    text = read(CF_UNICODETEXT.0 as u32);
+                    let _ = unsafe { CloseClipboard() };
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done.send(text).unwrap();
+        });
+        let text = loop {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            if let Ok(text) = heard.recv_timeout(Duration::from_millis(5)) {
+                break text;
+            }
+        };
+        reader.join().unwrap();
+
+        let units: Vec<u16> = text.unwrap().as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).take_while(|&unit| unit != 0).collect();
+        assert_eq!(String::from_utf16_lossy(&units), "dictated line");
+        assert_eq!(RENDERED.get(), 1);
+        assert_eq!(unsafe { GetClipboardSequenceNumber() }, sequence);
+
+        restore(window, &before).unwrap();
+        unsafe { DestroyWindow(window).unwrap() };
+    }
 }

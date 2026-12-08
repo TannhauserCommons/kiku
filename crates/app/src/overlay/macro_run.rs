@@ -43,7 +43,7 @@ use windows::{
     },
 };
 
-use super::{clipboard, give_back, keys, lend_clipboard, plain_error, share, Lent};
+use super::{clipboard, give_back, keys, lend_clipboard, lend_text, plain_error, share, Lent};
 use crate::{
     processes::{snapshot, Process},
 };
@@ -114,9 +114,9 @@ impl<'a> MacroRun<'a> {
         Outcome { erase: self.erase.get(), delay: self.delay.get(), notices: self.notices.take(), failed: self.failed.get(), actions: self.actions.take() }
     }
 
-    /// Lends the clipboard with `put`, then pastes with `paste`; a failure is told and stops the rest.
-    fn lend(&self, put: impl FnOnce(HWND) -> windows::core::Result<()>, paste: impl FnOnce()) {
-        match lend_clipboard(self.hwnd, &mut self.lent.borrow_mut(), put) {
+    /// Lends the clipboard with `lender`, then pastes with `paste`; a failure is told and stops the rest.
+    fn lend(&self, lender: impl FnOnce(HWND, &mut Option<Lent>) -> windows::core::Result<()>, paste: impl FnOnce()) {
+        match lender(self.hwnd, &mut self.lent.borrow_mut()) {
             Ok(()) => paste(),
             Err(error) => {
                 self.notices.borrow_mut().push(format!("Couldn't paste what you said: {}", plain_error(&error)));
@@ -214,12 +214,12 @@ impl Context for MacroRun<'_> {
 
 impl Executor for MacroRun<'_> {
     fn paste_text(&self, text: &Private) {
-        self.lend(|hwnd| clipboard::lend(hwnd, &clipboard_text(text.reveal())), || keys::paste(None));
+        self.lend(|hwnd, lent| lend_text(hwnd, lent, &clipboard_text(text.reveal())), || keys::paste(None));
         self.erase.set((!self.failed.get()).then(|| text.reveal().chars().count()));
     }
 
     fn paste_files(&self, files: &[PathBuf]) {
-        self.lend(|hwnd| clipboard::lend_files(hwnd, files), || keys::press_keys(&ctrl(b'V')));
+        self.lend(|hwnd, lent| lend_clipboard(hwnd, lent, |hwnd| clipboard::lend_files(hwnd, files)), || keys::press_keys(&ctrl(b'V')));
     }
 
     fn press(&self, chords: &[Vec<Key>]) {
