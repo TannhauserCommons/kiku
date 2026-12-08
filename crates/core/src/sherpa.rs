@@ -301,7 +301,7 @@ impl PhraseStream<'_> {
         stream.accept_waveform(SAMPLE_RATE as i32, samples);
         self.engine.recognizer.decode(&stream);
         let Some(result) = stream.get_result() else { return Default::default() };
-        let text = result.text.trim().to_owned();
+        let text = phrase_text(self.engine.kind, &result.text, &result.tokens);
         let text = match &self.engine.hotwords {
             Some(hotwords) => without_repeats(&text, &hotwords.lock().unwrap()),
             None => text,
@@ -320,6 +320,13 @@ impl PhraseStream<'_> {
         let tokens = if split_text(&tokens, &[]) == [said] { tokens } else { Vec::new() };
         (text, tokens)
     }
+}
+
+/// A phrase's text, trimmed. A NeMo transducer's is its tokens joined: sherpa-onnx's text drops every space before
+/// an ASCII symbol (`say $300` becomes `say$300`) to join CJK text, which Parakeet models don't write.
+fn phrase_text(kind: PhraseModel, text: &str, tokens: &[String]) -> String {
+    let text = if kind == PhraseModel::NemoTransducer { tokens.concat() } else { text.to_owned() };
+    text.trim().to_owned()
 }
 
 /// The middle of the quietest [`QUIET_FRAME`] of `samples`, as an index into them.
@@ -512,6 +519,21 @@ mod tests {
         assert_eq!(without_repeats("in New York New York.", &words), "in New York.");
         assert_eq!(without_repeats("Kiku and Kiku again", &words), "Kiku and Kiku again");
         assert_eq!(without_repeats("No  no, Kiku.", &words), "No  no, Kiku.", "untouched text keeps its spacing");
+    }
+
+    /// Dictating "say $300" gave "say$300". The tokens and texts are what Parakeet Unified int8 decoded from spoken
+    /// clips through sherpa-onnx: its tokens hold the space before `$`, its text doesn't.
+    #[test]
+    fn a_parakeet_line_keeps_the_space_before_a_dollar_sign() {
+        let heard = |tokens: &[&str]| tokens.iter().map(|token| token.to_string()).collect::<Vec<_>>();
+        let say = heard(&[" If", " I", " w", "ant", " to", " say", " ", "$", "3", "0", "0", " r", "ight", " the", "re"]);
+        let paid = heard(&[" The", "y", " p", "a", "id", " ", "$", "3", ",", "0", "0", "0", " for", " the", " car", "."]);
+        let pounds = heard(&[" It", " co", "st", " me", " ", "£", "5", "0", " and", " ", "2", "0", " e", "uro", "s", " yes", "ter", "day", "."]);
+        let nemo = PhraseModel::NemoTransducer;
+        assert_eq!(phrase_text(nemo, "If I want to say$300 right there", &say), "If I want to say $300 right there");
+        assert_eq!(phrase_text(nemo, "They paid$3,000 for the car.", &paid), "They paid $3,000 for the car.");
+        assert_eq!(phrase_text(nemo, "It cost me £50 and 20 euros yesterday.", &pounds), "It cost me £50 and 20 euros yesterday.");
+        assert_eq!(phrase_text(PhraseModel::SenseVoice, "say$300", &say), "say$300", "other models keep sherpa-onnx's text, which joins CJK on purpose");
     }
 
     #[test]
